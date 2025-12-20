@@ -1,0 +1,39 @@
+{
+  "name": "jj-game",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Phone Controller → Phaser Game via WebSocket",
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev:server & npm run dev:controller & npm run dev:game",
+    "dev:server": "npm run dev --workspace=apps/server",
+    "dev:controller": "npm run dev --workspace=apps/controller",
+    "dev:game": "npm run dev --workspace=apps/game",
+    "build": "npm run build --workspaces",
+    "lint": "npm run lint --workspaces",
+    "format": "prettier --write \"apps/**/*.{ts,tsx,json,css,md}\"",
+    "format:check": "prettier --check \"apps/**/*.{ts,tsx,json,css,md}\""
+  },
+  "devDependencies": {
+    "@typescript-eslint/eslint-plugin": "^6.21.0",
+    "@typescript-eslint/parser": "^6.21.0",
+    "eslint": "^8.56.0",
+    "prettier": "^3.1.1",
+    "typescript": "^5.3.3"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  },
+  "keywords": [
+    "phaser",
+    "websocket",
+    "controller",
+    "game",
+    "mobile"
+  ],
+  "author": "",
+  "license": "MIT"
+}
