@@ -16,6 +16,13 @@ export interface JumpMessage {
   t: 'jump';
   ts: number;
 }
+export interface GamepadButtonMessage {
+  t: 'gamepadButton';
+  button: number;
+  pressed: boolean;
+  value: number;
+  ts: number;
+}
 export interface MoveMessage {
   t: 'move';
   type: 'stickImpulse';
@@ -46,6 +53,7 @@ export type Message =
   | HelloMessage
   | StickMessage
   | JumpMessage
+  | GamepadButtonMessage
   | MoveMessage
   | ConnectedMessage
   | DisconnectedMessage;

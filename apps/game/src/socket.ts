@@ -1,4 +1,4 @@
-import type { Message, MoveMessage, StickMessage } from './types';
+import type { GamepadButtonMessage, Message, MoveMessage, StickMessage } from './types';
 
 // Auto-detect ws:// or wss:// based on page protocol
 const WS_PROTOCOL = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -24,6 +24,7 @@ export class GameSocket {
   private onStick: (x: number, y: number) => void;
   private onJump: () => void;
   private onMove: (msg: MoveMessage) => void;
+  private onGamepadButton: (msg: GamepadButtonMessage) => void;
   private onConnected: () => void;
   private onDisconnected: () => void;
 
@@ -33,6 +34,7 @@ export class GameSocket {
       onStick: (x: number, y: number) => void;
       onJump: () => void;
       onMove: (msg: MoveMessage) => void;
+      onGamepadButton: (msg: GamepadButtonMessage) => void;
       onConnected: () => void;
       onDisconnected: () => void;
     }
@@ -41,6 +43,7 @@ export class GameSocket {
     this.onStick = callbacks.onStick;
     this.onJump = callbacks.onJump;
     this.onMove = callbacks.onMove;
+    this.onGamepadButton = callbacks.onGamepadButton;
     this.onConnected = callbacks.onConnected;
     this.onDisconnected = callbacks.onDisconnected;
   }
@@ -67,6 +70,9 @@ export class GameSocket {
             break;
           case 'move':
             this.onMove((msg as MoveMessage));
+            break;
+          case 'gamepadButton':
+            this.onGamepadButton(msg as GamepadButtonMessage);
             break;
           case 'connected':
             if (msg.role === 'controller') {

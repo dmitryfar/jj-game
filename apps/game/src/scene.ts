@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { GameSocket } from './socket';
 import { QRCodeDisplay } from './qrcode';
+import { RemoteGamepadManager } from './remoteGamepad';
 
 export class GameScene extends Phaser.Scene {
   private player!: Phaser.Physics.Arcade.Sprite;
@@ -28,6 +29,8 @@ export class GameScene extends Phaser.Scene {
   private debugText!: Phaser.GameObjects.Text;
   private controllerConnected = false;
   private qrCode?: QRCodeDisplay;
+  private readonly remoteJumpButton = 0;
+  private remoteGamepad?: RemoteGamepadManager;
 
   constructor() {
     super({ key: 'GameScene' });
@@ -143,6 +146,13 @@ export class GameScene extends Phaser.Scene {
       .setScrollFactor(0)
       .setDepth(100);
 
+    // Prepare remote gamepad representation
+    this.remoteGamepad = new RemoteGamepadManager(this, {
+      id: 'Phone Controller',
+      buttonCount: 12,
+      axisCount: 4,
+    });
+
     // Initialize WebSocket
     this.socket = new GameSocket(this.room, {
       onStick: (x, y) => {
@@ -152,6 +162,7 @@ export class GameScene extends Phaser.Scene {
       onJump: () => {
         console.log('Jump command received');
         this.jumpPressed = true;
+        this.remoteGamepad?.pulseButton(this.remoteJumpButton);
       },
       onMove: (msg) => {
         console.log('Received move message:', msg);
@@ -162,13 +173,22 @@ export class GameScene extends Phaser.Scene {
         this.lastMoveBeta = msg.beta;
         this.lastMoveGamma = msg.gamma;
         this.gammaEnabled = msg.useGamma;
+        this.remoteGamepad?.setAxis(0, msg.x);
+        this.remoteGamepad?.setAxis(1, msg.y);
+        this.remoteGamepad?.setAxis(2, Phaser.Math.Clamp(msg.dx, -1, 1));
+        this.remoteGamepad?.setAxis(3, Phaser.Math.Clamp(msg.dy, -1, 1));
+      },
+      onGamepadButton: (msg) => {
+        this.remoteGamepad?.setButton(msg.button, msg.pressed, msg.value);
       },
       onConnected: () => {
         this.controllerConnected = true;
+        this.remoteGamepad?.connect();
         this.updateStatus();
       },
       onDisconnected: () => {
         this.controllerConnected = false;
+        this.remoteGamepad?.disconnect();
         this.updateStatus();
       },
     });

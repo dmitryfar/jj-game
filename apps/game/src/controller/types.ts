@@ -25,3 +25,11 @@ export interface MoveMessage extends Message {
   ts: number;
 }
 
+export interface GamepadButtonMessage extends Message {
+  t: 'gamepadButton';
+  button: number;
+  pressed: boolean;
+  value: number;
+  ts: number;
+}
+
