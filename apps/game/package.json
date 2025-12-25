@@ -7,7 +7,7 @@
     "dev": "vite --port 3003",
     "dev:game": "vite --port 3003 --open /game",
     "dev:controller": "vite --port 3003 --open /controller",
-    "dev:server": "tsx watch src/server/index.ts",
+    "dev:server": "tsx watch --clear-screen=false --exclude \"./*.timestamp-*.mjs\" --exclude \"./vite.config.*.timestamp-*.mjs\" src/server/index.ts",
     "start:server": "node dist/server/index.js",
     "build": "vite build && tsc -p tsconfig.json",
     "build:all": "vite build && tsc -p tsconfig.json",
