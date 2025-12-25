@@ -1,11 +1,93 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import type { Message } from './types';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import type { GamepadButtonMessage, Message } from './types';
 
 // Auto-detect ws:// or wss:// based on page protocol
 const WS_PROTOCOL = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 const WS_HOST = import.meta.env.VITE_WS_HOST || window.location.hostname;
 const WS_PORT = import.meta.env.VITE_WS_PORT || '3001';
 const WS_URL = import.meta.env.VITE_WS_URL || `${WS_PROTOCOL}//${WS_HOST}:${WS_PORT}`;
+
+const GESTURE_CONFIG_STORAGE_KEY = 'jj-controller-gesture-config';
+
+const BUTTON_OPTIONS = [
+  { label: 'A (0)', value: 0 },
+  { label: 'B (1)', value: 1 },
+  { label: 'X (2)', value: 2 },
+  { label: 'Y (3)', value: 3 },
+  { label: 'L1 (4)', value: 4 },
+  { label: 'R1 (5)', value: 5 },
+];
+
+type GestureMode = 'pulse' | 'hold';
+
+interface GestureMapping {
+  buttonIndex: number;
+  mode: GestureMode;
+  pulseMs: number;
+}
+
+interface OscillationMapping extends GestureMapping {
+  sequence: number[];
+  tiltThreshold: number;
+  hysteresis: number;
+  accelThreshold: number;
+  cooldownMs: number;
+}
+
+interface GestureConfig {
+  jump: GestureMapping;
+  oscillation: OscillationMapping;
+}
+
+const DEFAULT_GESTURE_CONFIG: GestureConfig = {
+  jump: { buttonIndex: 0, mode: 'pulse', pulseMs: 120 },
+  oscillation: {
+    buttonIndex: 1,
+    mode: 'pulse',
+    pulseMs: 140,
+    sequence: [1],
+    tiltThreshold: 13,
+    hysteresis: 4,
+    accelThreshold: 3,
+    cooldownMs: 170,
+  },
+};
+
+const loadGestureConfig = (): GestureConfig => {
+  if (typeof window === 'undefined') {
+    return DEFAULT_GESTURE_CONFIG;
+  }
+  try {
+    const raw = window.localStorage.getItem(GESTURE_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        jump: { ...DEFAULT_GESTURE_CONFIG.jump, ...(parsed.jump ?? {}) },
+        oscillation: { ...DEFAULT_GESTURE_CONFIG.oscillation, ...(parsed.oscillation ?? {}) },
+      };
+    }
+  } catch (err) {
+    console.warn('[Gesture] Failed to load config', err);
+  }
+  return DEFAULT_GESTURE_CONFIG;
+};
+
+const persistGestureConfig = (config: GestureConfig) => {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.setItem(GESTURE_CONFIG_STORAGE_KEY, JSON.stringify(config));
+  } catch (err) {
+    console.warn('[Gesture] Failed to persist config', err);
+  }
+};
+
+const parseSequenceInput = (value: string): number[] =>
+  value
+    .split(',')
+    .map((segment) => Number.parseInt(segment.trim(), 10))
+    .filter((num) => !Number.isNaN(num) && num >= 0);
 
 interface SensorData {
   alpha: number;
@@ -22,38 +104,65 @@ interface CalibrationData {
 }
 
 export default function App() {
+  const initialConfig = useMemo(() => loadGestureConfig(), []);
   const [room, setRoom] = useState('');
   const [connected, setConnected] = useState(false);
   const [permissionGranted, setPermissionGranted] = useState(false);
   const [sensorsEnabled, setSensorsEnabled] = useState(false);
-  const [sensorData, setSensorData] = useState<SensorData>({
-    alpha: 0,
-    beta: 0,
-    gamma: 0,
-    ax: 0,
-    ay: 0,
-    az: 0,
-  });
+  const [sensorData, setSensorData] = useState<SensorData>(
+    initializeSensorData
+  );
   const [stick, setStick] = useState({ x: 0, y: 0 });
   const [calibration, setCalibration] = useState<CalibrationData>({ beta: 0, gamma: 0 });
+  const [gestureConfig, setGestureConfig] = useState<GestureConfig>(initialConfig);
+  const [sequenceText, setSequenceText] = useState(initialConfig.oscillation.sequence.join(','));
+  const [oscillationLabel, setOscillationLabel] = useState('idle');
+  const [sensorStatus, setSensorStatus] = useState('Not started');
 
   const wsRef = useRef<WebSocket | null>(null);
   const lastJumpRef = useRef(0);
   const sendCountRef = useRef(0);
-  const [sensorStatus, setSensorStatus] = useState('Not started');
+  const releaseTimersRef = useRef(new Map<number, number>());
+  const gestureConfigRef = useRef(gestureConfig);
+  const oscillationStateRef = useRef({
+    current: 'center' as 'center' | 'left' | 'right',
+    lastSide: 0,
+    centerSeen: false,
+    lastEmit: 0,
+  });
+  const sequenceIndexRef = useRef(0);
+  const accelXRef = useRef(0);
 
-  // Get room from URL or generate
+  function initializeSensorData(): SensorData {
+    return { alpha: 0, beta: 0, gamma: 0, ax: 0, ay: 0, az: 0 };
+  }
+
+  useEffect(() => {
+    gestureConfigRef.current = gestureConfig;
+    setSequenceText(gestureConfig.oscillation.sequence.join(','));
+    sequenceIndexRef.current = 0;
+  }, [gestureConfig]);
+
+  useEffect(() => () => releaseTimersRef.current.forEach((timer) => window.clearTimeout(timer)), []);
+
+  const updateGestureConfig = useCallback((updater: (prev: GestureConfig) => GestureConfig) => {
+    setGestureConfig((prev) => {
+      const next = updater(prev);
+      persistGestureConfig(next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const urlRoom = params.get('room');
-    if (urlRoom) {
-      setRoom(urlRoom.toUpperCase());
-    } else {
-      setRoom(Math.random().toString(36).substring(2, 8).toUpperCase());
-    }
+    setRoom(urlRoom ? urlRoom.toUpperCase() : generateRoom());
   }, []);
 
-  // WebSocket connection
+  function generateRoom(): string {
+    return Math.random().toString(36).substring(2, 8).toUpperCase();
+  }
+
   useEffect(() => {
     if (!room) return;
 
@@ -76,55 +185,162 @@ export default function App() {
       console.error('[WS] Error:', err);
     };
 
-    return () => {
-      ws.close();
-    };
+    return () => ws.close();
   }, [room]);
 
-  // Send jump
+  const sendGamepadButton = useCallback(
+    (buttonIndex: number, pressed: boolean, value = pressed ? 1 : 0) => {
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+      const msg: GamepadButtonMessage = {
+        t: 'gamepadButton',
+        button: buttonIndex,
+        pressed,
+        value,
+        ts: Date.now(),
+      };
+      wsRef.current.send(JSON.stringify(msg));
+    },
+    []
+  );
+
+  const clearReleaseTimer = useCallback((buttonIndex: number) => {
+    const existing = releaseTimersRef.current.get(buttonIndex);
+    if (existing) {
+      window.clearTimeout(existing);
+      releaseTimersRef.current.delete(buttonIndex);
+    }
+  }, []);
+
+  const emitButtonPress = useCallback(
+    (buttonIndex: number, mapping: GestureMapping) => {
+      clearReleaseTimer(buttonIndex);
+      sendGamepadButton(buttonIndex, true);
+      const duration = Math.max(30, mapping.pulseMs);
+      const timer = window.setTimeout(() => {
+        sendGamepadButton(buttonIndex, false);
+        releaseTimersRef.current.delete(buttonIndex);
+      }, duration);
+      releaseTimersRef.current.set(buttonIndex, timer);
+    },
+    [clearReleaseTimer, sendGamepadButton]
+  );
+
+  const handleJumpGesture = useCallback(() => {
+    const mapping = gestureConfigRef.current.jump;
+    emitButtonPress(mapping.buttonIndex, mapping);
+    setOscillationLabel(`Jump → ${mapping.buttonIndex}`);
+  }, [emitButtonPress]);
+
+  const emitOscillationGesture = useCallback(() => {
+    const config = gestureConfigRef.current.oscillation;
+    const sequence = config.sequence.length ? config.sequence : [config.buttonIndex];
+    const idx = sequenceIndexRef.current % sequence.length;
+    const buttonIndex = sequence[idx];
+    sequenceIndexRef.current = (idx + 1) % sequence.length;
+    emitButtonPress(buttonIndex, config);
+    setOscillationLabel(`osc ${buttonIndex}`);
+  }, [emitButtonPress]);
+
+  const detectOscillation = useCallback(
+    (gamma: number) => {
+      if (!sensorsEnabled) return;
+      if (typeof window === 'undefined') return;
+
+      const portrait = window.innerHeight >= window.innerWidth;
+      if (!portrait) {
+        oscillationStateRef.current.centerSeen = false;
+        oscillationStateRef.current.current = 'center';
+        setOscillationLabel('landscape');
+        return;
+      }
+
+      const config = gestureConfigRef.current.oscillation;
+      const threshold = config.tiltThreshold;
+      const centerLimit = Math.max(0, threshold - config.hysteresis);
+      let nextState: 'center' | 'left' | 'right' = 'center';
+
+      if (gamma > threshold) {
+        nextState = 'right';
+      } else if (gamma < -threshold) {
+        nextState = 'left';
+      } else if (Math.abs(gamma) < centerLimit) {
+        nextState = 'center';
+      } else {
+        nextState = oscillationStateRef.current.current;
+      }
+
+      const state = oscillationStateRef.current;
+      if (nextState === 'center') {
+        state.centerSeen = true;
+        state.current = 'center';
+        return;
+      }
+
+      const sideValue = nextState === 'right' ? 1 : -1;
+      const now = Date.now();
+      const accelX = accelXRef.current;
+      const canEmit =
+        state.centerSeen &&
+        state.lastSide === -sideValue &&
+        now - state.lastEmit > config.cooldownMs &&
+        Math.abs(accelX) >= config.accelThreshold;
+
+      if (canEmit) {
+        state.lastEmit = now;
+        state.centerSeen = false;
+        emitOscillationGesture();
+      }
+
+      state.current = nextState;
+      state.lastSide = sideValue;
+    },
+    [emitOscillationGesture, sensorsEnabled]
+  );
+
   const sendJump = useCallback(() => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     const msg: Message = { t: 'jump', ts: Date.now() };
     wsRef.current.send(JSON.stringify(msg));
-  }, []);
+    handleJumpGesture();
+  }, [handleJumpGesture]);
 
-  const sendGamepadButton = useCallback((button = 1, pressed = true) => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    const msg: Message = { t: 'gamepadButton', button, pressed, value: pressed ? 1 : 0, ts: Date.now() } as any;
-    wsRef.current.send(JSON.stringify(msg));
-  }, []);
+  const handleOrientation = useCallback(
+    (event: DeviceOrientationEvent) => {
+      const alpha = event.alpha || 0;
+      const beta = event.beta || 0;
+      const gamma = event.gamma || 0;
+      setSensorData((prev) => ({
+        ...prev,
+        alpha,
+        beta,
+        gamma,
+      }));
+      setSensorStatus('Orientation OK');
+      detectOscillation(gamma);
+    },
+    [detectOscillation]
+  );
 
-  // Handle device orientation
-  const handleOrientation = useCallback((event: DeviceOrientationEvent) => {
-    console.log('[Sensors] Orientation:', event.alpha, event.beta, event.gamma);
-    setSensorData((prev) => ({
-      ...prev,
-      alpha: event.alpha || 0,
-      beta: event.beta || 0,
-      gamma: event.gamma || 0,
-    }));
-    setSensorStatus('Orientation OK');
-  }, []);
+  const handleMotion = useCallback(
+    (event: DeviceMotionEvent) => {
+      const acc = event.acceleration;
+      if (acc) {
+        const ax = acc.x || 0;
+        const ay = acc.y || 0;
+        const az = acc.z || 0;
+        accelXRef.current = ax;
+        setSensorData((prev) => ({ ...prev, ax, ay, az }));
 
-  // Handle device motion
-  const handleMotion = useCallback((event: DeviceMotionEvent) => {
-    const acc = event.acceleration;
-    if (acc) {
-      const ax = acc.x || 0;
-      const ay = acc.y || 0;
-      const az = acc.z || 0;
-
-      setSensorData((prev) => ({ ...prev, ax, ay, az }));
-
-      // Jump detection (acceleration spike)
-      const magnitude = Math.sqrt(ax * ax + ay * ay + az * az);
-      if (magnitude > 15 && Date.now() - lastJumpRef.current > 500) {
-        sendJump();
-        lastJumpRef.current = Date.now();
+        const magnitude = Math.sqrt(ax * ax + ay * ay + az * az);
+        if (magnitude > 15 && Date.now() - lastJumpRef.current > 500) {
+          sendJump();
+          lastJumpRef.current = Date.now();
+        }
       }
-    }
-    setSensorStatus('Motion OK');
-  }, []);
+      setSensorStatus('Motion OK');
+    },
+    [sendJump]
+  );
 
   // Enable sensors
   const enableSensors = useCallback(() => {
@@ -133,11 +349,6 @@ export default function App() {
     window.addEventListener('devicemotion', handleMotion, true);
     setSensorsEnabled(true);
     setSensorStatus('Listeners added');
-    
-    // Test if events are firing
-    setTimeout(() => {
-      console.log('[Sensors] Waiting for sensor data...');
-    }, 1000);
   }, [handleOrientation, handleMotion]);
 
   // Request sensor permissions
@@ -234,6 +445,19 @@ export default function App() {
     return () => clearInterval(interval);
   }, [connected, sensorsEnabled, stick]);
 
+  const handleJumpButtonClick = useCallback(() => {
+    sendJump();
+  }, [sendJump]);
+
+  const handleSequenceBlur = () => {
+    const parsed = parseSequenceInput(sequenceText);
+    const nextSequence = parsed.length ? parsed : DEFAULT_GESTURE_CONFIG.oscillation.sequence;
+    updateGestureConfig((prev) => ({
+      ...prev,
+      oscillation: { ...prev.oscillation, sequence: nextSequence },
+    }));
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', padding: '20px' }}>
       <h1 style={{ fontSize: '24px', marginBottom: '20px' }}>Phone Controller</h1>
@@ -265,7 +489,7 @@ export default function App() {
           </button>
 
           <button
-            onClick={sendJump}
+            onClick={handleJumpButtonClick}
             disabled={!connected}
             style={{
               background: '#ffc107',
@@ -277,23 +501,172 @@ export default function App() {
           >
             JUMP
           </button>
-          <div style={{ marginBottom: '20px' }}>
-            <button
-              onClick={() => sendGamepadButton(1, true)}
-              disabled={!connected}
-              style={{ marginRight: '8px' }}
-            >
-              Send Button 1 (down)
-            </button>
-            <button
-              onClick={() => sendGamepadButton(1, false)}
-              disabled={!connected}
-            >
-              Send Button 1 (up)
-            </button>
-          </div>
         </>
       )}
+
+      <div
+        style={{
+          border: '1px solid #ccc',
+          borderRadius: '6px',
+          padding: '12px',
+          marginBottom: '20px',
+          background: '#f9f9f9',
+        }}
+      >
+        <h3 style={{ margin: '0 0 10px 0' }}>Gesture Settings</h3>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px' }}>
+          <div>
+            <label>
+              Jump button
+              <br />
+              <select
+                value={gestureConfig.jump.buttonIndex}
+                onChange={(event) =>
+                  updateGestureConfig((prev) => ({
+                    ...prev,
+                    jump: { ...prev.jump, buttonIndex: Number(event.target.value) },
+                  }))
+                }
+              >
+                {BUTTON_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div>
+            <label>
+              Jump mode
+              <br />
+              <select
+                value={gestureConfig.jump.mode}
+                onChange={(event) =>
+                  updateGestureConfig((prev) => ({
+                    ...prev,
+                    jump: { ...prev.jump, mode: event.target.value as GestureMode },
+                  }))
+                }
+              >
+                <option value="pulse">Pulse</option>
+                <option value="hold">Hold</option>
+              </select>
+            </label>
+          </div>
+
+          <div>
+            <label>
+              Jump pulse (ms)
+              <br />
+              <input
+                type="number"
+                value={gestureConfig.jump.pulseMs}
+                min={30}
+                step={10}
+                onChange={(event) =>
+                  updateGestureConfig((prev) => ({
+                    ...prev,
+                    jump: { ...prev.jump, pulseMs: Number(event.target.value) },
+                  }))
+                }
+              />
+            </label>
+          </div>
+
+          <div>
+            <label>
+              Oscillation sequence
+              <br />
+              <input
+                type="text"
+                value={sequenceText}
+                onChange={(event) => setSequenceText(event.target.value)}
+                onBlur={handleSequenceBlur}
+                style={{ width: '120px' }}
+              />
+              <small>comma separated indexes</small>
+            </label>
+          </div>
+
+          <div>
+            <label>
+              Oscillation mode
+              <br />
+              <select
+                value={gestureConfig.oscillation.mode}
+                onChange={(event) =>
+                  updateGestureConfig((prev) => ({
+                    ...prev,
+                    oscillation: { ...prev.oscillation, mode: event.target.value as GestureMode },
+                  }))
+                }
+              >
+                <option value="pulse">Pulse</option>
+                <option value="hold">Hold</option>
+              </select>
+            </label>
+          </div>
+
+          <div>
+            <label>
+              Oscillation pulse (ms)
+              <br />
+              <input
+                type="number"
+                value={gestureConfig.oscillation.pulseMs}
+                min={30}
+                step={10}
+                onChange={(event) =>
+                  updateGestureConfig((prev) => ({
+                    ...prev,
+                    oscillation: { ...prev.oscillation, pulseMs: Number(event.target.value) },
+                  }))
+                }
+              />
+            </label>
+          </div>
+
+          <div>
+            <label>
+              Tilt threshold
+              <br />
+              <input
+                type="number"
+                value={gestureConfig.oscillation.tiltThreshold}
+                min={5}
+                max={30}
+                onChange={(event) =>
+                  updateGestureConfig((prev) => ({
+                    ...prev,
+                    oscillation: { ...prev.oscillation, tiltThreshold: Number(event.target.value) },
+                  }))
+                }
+              />
+            </label>
+          </div>
+
+          <div>
+            <label>
+              Cooldown (ms)
+              <br />
+              <input
+                type="number"
+                value={gestureConfig.oscillation.cooldownMs}
+                min={80}
+                step={10}
+                onChange={(event) =>
+                  updateGestureConfig((prev) => ({
+                    ...prev,
+                    oscillation: { ...prev.oscillation, cooldownMs: Number(event.target.value) },
+                  }))
+                }
+              />
+            </label>
+          </div>
+        </div>
+      </div>
 
       <div style={{ flex: 1, overflow: 'auto', fontSize: '14px', fontFamily: 'monospace' }}>
         <h3>Debug Info</h3>
@@ -302,6 +675,7 @@ export default function App() {
         </div>
         <div>Sensors Enabled: {sensorsEnabled ? 'YES' : 'NO'}</div>
         <div>Permission: {permissionGranted ? 'Granted' : 'Not granted'}</div>
+        <div>Oscillation: {oscillationLabel}</div>
         <div>HTTPS: {window.location.protocol === 'https:' ? 'YES ✅' : 'NO ❌ (required!)'}</div>
         <hr />
         <div>Stick X: {stick.x.toFixed(2)}</div>

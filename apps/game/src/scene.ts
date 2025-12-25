@@ -174,7 +174,7 @@ export class GameScene extends Phaser.Scene {
       .setDepth(200)
       .setOrigin(0, 0);
 
-    const testButton = this.add
+    this.add
       .text(600, 80, 'Remote pad test', {
         fontSize: '14px',
         color: '#fff',

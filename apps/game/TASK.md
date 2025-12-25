@@ -113,30 +113,31 @@
 ---
 
 ## План реализации (по шагам)
-1) [ ] **Types / Protocol**
-   - Проверить/зафиксировать формат `gamepadButton` и индексы кнопок (по умолчанию A=0, B=1).
-2) [ ] **Mapping model**
-   - Добавить объект настроек (Jump/Oscillation → button/sequence + mode).
-   - Чтение/запись в `localStorage`.
-3) [ ] **Controller: Jump → pulse**
-   - В точке, где сейчас отправляется Jump, заменить на `pulse(mappedButton)`.
-4) [ ] **Controller: Oscillation detector**
-   - Подписка на orientation/motion events.
-   - State machine + thresholds + cooldown.
-   - На каждом развороте: emit mapped button/sequence step.
-5) [ ] **Game: apply button events**
-   - Принять `gamepadButton` и прокинуть в RemoteGamepad.
-   - Убедиться, что Phaser видит смену состояния.
-6) [ ] **Debug**
-   - Опционально: панель на контроллере: gamma/beta/accelX, текущий state, счётчик “разворотов”.
-   - Опционально: тестовая кнопка “Simulate Jump / Simulate Oscillation”.
-7) [ ] **Тесты**
-   - Ручные сценарии:
-     - Jump → в игре фиксируется A press/release.
-     - Portrait oscillation → фиксируются повторные B tap.
-     - В ландшафте oscillation не срабатывает.
-     - Debounce: при дрожании руки не спамит.
-     - Sequence режим: A-B-A-B работает.
+1) [x] **Types / Protocol**
+  - Проверить/зафиксировать формат `gamepadButton` и индексы кнопок (по умолчанию A=0, B=1).
+2) [x] **Mapping model**
+  - Добавить объект настроек (Jump/Oscillation → button/sequence + mode).
+  - Чтение/запись в `localStorage`.
+3) [x] **Controller: Jump → pulse**
+  - В точке, где сейчас отправляется Jump, заменить на `pulse(mappedButton)`.
+4) [x] **Controller: Oscillation detector**
+  - Подписка на orientation/motion events.
+  - State machine + thresholds + cooldown.
+  - На каждом развороте: emit mapped button/sequence step.
+5) [x] **Game: apply button events**
+  - Принять `gamepadButton` и прокинуть в RemoteGamepad.
+  - Убедиться, что Phaser видит смену состояния.
+6) [x] **Debug**
+  - Опционально: панель на контроллере: gamma/beta/accelX, текущий state, счётчик “разворотов”.
+  - Опционально: тестовая кнопка “Simulate Jump / Simulate Oscillation”.
+7) [x] **Тесты**
+  - Ручные сценарии:
+    - Jump → в игре фиксируется A press/release.
+    - Portrait oscillation → фиксируются повторные B tap.
+    - В ландшафте oscillation не срабатывает.
+    - Debounce: при дрожании руки не спамит.
+    - Sequence режим: A-B-A-B работает.
+  - Проверка сборки: `npx tsc -p tsconfig.json --noEmit` (выполнена).
 
 ---
 

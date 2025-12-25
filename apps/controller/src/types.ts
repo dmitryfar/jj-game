@@ -17,6 +17,14 @@ export interface JumpMessage {
   ts: number;
 }
 
+export interface GamepadButtonMessage {
+  t: 'gamepadButton';
+  button: number;
+  pressed: boolean;
+  value: number;
+  ts: number;
+}
+
 export interface PingMessage {
   t: 'ping';
   ts: number;
@@ -28,4 +36,10 @@ export interface PongMessage {
   serverTs?: number;
 }
 
-export type Message = HelloMessage | StickMessage | JumpMessage | PingMessage | PongMessage;
+export type Message =
+  | HelloMessage
+  | StickMessage
+  | JumpMessage
+  | GamepadButtonMessage
+  | PingMessage
+  | PongMessage;
