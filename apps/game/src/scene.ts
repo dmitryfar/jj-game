@@ -32,6 +32,8 @@ export class GameScene extends Phaser.Scene {
   private readonly remoteJumpButton = 0;
   private remoteGamepad?: RemoteGamepadManager;
 
+  private debugDiv!: HTMLDivElement;
+
   constructor() {
     super({ key: 'GameScene' });
     this.room = this.getRoomFromURL();
@@ -127,6 +129,19 @@ export class GameScene extends Phaser.Scene {
       .setScrollFactor(0)
       .setDepth(100);
 
+    this.debugDiv = document.createElement('div');
+    this.debugDiv.style.position = 'absolute';
+    this.debugDiv.style.top = '10px';
+    this.debugDiv.style.left = '10px';
+    this.debugDiv.style.color = 'black';
+    this.debugDiv.style.backgroundColor = 'white';
+    this.debugDiv.style.padding = '10px';
+    this.debugDiv.style.fontFamily = 'monospace';
+    this.debugDiv.style.whiteSpace = 'pre';
+    this.debugDiv.style.zIndex = '1000';
+    this.debugDiv.style.border = '1px solid gray';
+    document.body.appendChild(this.debugDiv);
+
     // Get controller URL from environment or generate from current location
     const controllerUrl = this.getControllerURL();
     
@@ -145,6 +160,66 @@ export class GameScene extends Phaser.Scene {
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(100);
+
+    // Debug panel for pad1
+    const padPanel = this.add
+      .text(600, 10, 'Pad1: (none)', {
+        fontSize: '14px',
+        color: '#000',
+        backgroundColor: '#fff',
+        padding: { x: 8, y: 6 },
+        align: 'left',
+      })
+      .setScrollFactor(0)
+      .setDepth(200)
+      .setOrigin(0, 0);
+
+    const testButton = this.add
+      .text(600, 80, 'Remote pad test', {
+        fontSize: '14px',
+        color: '#fff',
+        backgroundColor: '#007bff',
+        padding: { x: 10, y: 8 },
+      })
+      .setInteractive()
+      .setScrollFactor(0)
+      .setDepth(200)
+      .on('pointerdown', async () => {
+        // Ensure remote pad exists and connect it
+        this.remoteGamepad = this.remoteGamepad || new RemoteGamepadManager(this, { id: 'Phone Controller', buttonCount: 8, axisCount: 4 });
+        this.remoteGamepad.connect();
+
+        // Listen for the Phaser input.gamepad connected event
+        const onConnected = (pad: any) => {
+          padPanel.setText(`Pad1: connected id=${pad.id} index=${pad.index} buttons=${pad.buttons?.length || 0} axes=${pad.axes?.length || 0}`);
+        };
+
+        this.input.gamepad?.once('connected', onConnected);
+
+        // Check navigator.getGamepads()
+        const pads = (navigator.getGamepads && navigator.getGamepads()) || [];
+        const found = pads.find((p: any) => p && p.id && p.id.indexOf('Phone Controller') !== -1);
+        if (found) {
+          padPanel.setText(`Pad1: detected via navigator.getGamepads() id=${found.id} index=${found.index}`);
+        }
+        // Also update after small delay to allow plugin to pick it up
+        setInterval(() => {
+          const pad1 = this.input.gamepad?.pad1 as any;
+          if (pad1) {
+            padPanel.setText(`Pad1: plugin id=${pad1.id} index=${pad1.index} buttons=${pad1.buttons?.length}`);
+            this.debugDiv.innerText = `Pad1 Debug Info:\n` +
+              `ID: ${pad1.id}\n` +
+              `Index: ${pad1.index}\n` +
+              `Buttons: ${pad1.buttons.length}\n` +
+              `Axes: ${pad1.axes.length}\n` +
+              `Axes State:\n${pad1.axes.map((a: Phaser.Input.Gamepad.Axis, i: number) => `  [${i}]: value=${a.getValue()}, threshold=${a.threshold}`).join('\n')}\n` +
+              `Connected: ${pad1.connected}\n` +
+              `Mapping: ${pad1.mapping}\n` +
+              `Buttons State:\n${pad1.buttons.map((b: any, i: number) => `  [${i}]: pressed=${b.pressed} value=${b.value}`).join('\n')}\n` +
+              ``;
+          }
+        }, 250);
+      });
 
     // Prepare remote gamepad representation
     this.remoteGamepad = new RemoteGamepadManager(this, {
@@ -241,6 +316,7 @@ export class GameScene extends Phaser.Scene {
         `Player Y: ${Math.round(this.player.y)}\n` +
         `On Ground: ${onGround}`
     );
+
   }
 
   private updateStatus() {

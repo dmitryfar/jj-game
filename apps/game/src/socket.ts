@@ -60,7 +60,7 @@ export class GameSocket {
     this.ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as Message;
-
+        console.log('[WS] Received message:', msg);
         switch (msg.t) {
           case 'stick':
             this.onStick((msg as StickMessage).x, (msg as StickMessage).y);

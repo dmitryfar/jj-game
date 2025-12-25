@@ -88,6 +88,12 @@ export default function App() {
     wsRef.current.send(JSON.stringify(msg));
   }, []);
 
+  const sendGamepadButton = useCallback((button = 1, pressed = true) => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    const msg: Message = { t: 'gamepadButton', button, pressed, value: pressed ? 1 : 0, ts: Date.now() } as any;
+    wsRef.current.send(JSON.stringify(msg));
+  }, []);
+
   // Handle device orientation
   const handleOrientation = useCallback((event: DeviceOrientationEvent) => {
     console.log('[Sensors] Orientation:', event.alpha, event.beta, event.gamma);
@@ -271,6 +277,21 @@ export default function App() {
           >
             JUMP
           </button>
+          <div style={{ marginBottom: '20px' }}>
+            <button
+              onClick={() => sendGamepadButton(1, true)}
+              disabled={!connected}
+              style={{ marginRight: '8px' }}
+            >
+              Send Button 1 (down)
+            </button>
+            <button
+              onClick={() => sendGamepadButton(1, false)}
+              disabled={!connected}
+            >
+              Send Button 1 (up)
+            </button>
+          </div>
         </>
       )}
 

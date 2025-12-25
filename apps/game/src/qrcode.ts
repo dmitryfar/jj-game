@@ -69,7 +69,7 @@ export class QRCodeDisplay {
     this.container.appendChild(this.instructionText);
     this.container.appendChild(this.qrCanvas);
     this.container.appendChild(this.urlText);
-    document.body.appendChild(this.container);
+    // document.body.appendChild(this.container);
 
     // Generate QR code
     this.updateQRCode(controllerUrl);

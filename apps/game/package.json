@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 3003",
-    "dev:game": "vite --port 3003 --open /game",
+    "dev:game-o": "vite --port 3003 --open /game",
+    "dev:game": "vite --port 3003",
     "dev:controller": "vite --port 3003 --open /controller",
     "dev:server": "tsx watch --clear-screen=false --exclude \"./*.timestamp-*.mjs\" --exclude \"./vite.config.*.timestamp-*.mjs\" src/server/index.ts",
     "start:server": "node dist/server/index.js",

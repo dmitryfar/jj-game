@@ -105,7 +105,7 @@ export class RemoteGamepadManager {
     }
 
     this.ensureButtonCapacity(buttonIndex);
-    const button = this.padState.buttons[buttonIndex];
+    const button: MutableGamepadButton = this.padState.buttons[buttonIndex];
     button.pressed = pressed;
     button.value = Math.max(0, Math.min(1, value));
     button.touched = pressed;
