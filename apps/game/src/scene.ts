@@ -3,14 +3,32 @@ import { GameSocket } from './socket';
 import { QRCodeDisplay } from './qrcode';
 import { RemoteGamepadManager } from './remoteGamepad';
 
+interface LevelGap {
+  y: number;
+  gapWidth: number;
+  gapCenter: number;
+  speed: number;
+  direction: number;
+  left: Phaser.GameObjects.Rectangle;
+  right: Phaser.GameObjects.Rectangle;
+}
+
 export class GameScene extends Phaser.Scene {
   private player!: Phaser.Physics.Arcade.Sprite;
-  private platforms!: Phaser.Physics.Arcade.StaticGroup;
+  private platformSegments!: Phaser.Physics.Arcade.StaticGroup;
+  private levels: LevelGap[] = [];
+  private readonly platformThickness = 18;
+  private readonly levelCount = 5;
+  private readonly gapSpeedBase = 90;
+  private readonly gapWidthBase = 190;
+  private lastLevelTouched = -1;
+  private levelsDropped = 0;
+  private goalReached = false;
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
   private socket!: GameSocket;
   private room: string;
 
-  // Controller input state
+  // Controller input state (ensure defaults so debug code is safe)
   private stickX = 0;
   private stickY = 0;
   private jumpPressed = false;
@@ -24,16 +42,6 @@ export class GameScene extends Phaser.Scene {
   private readonly IMPULSE_ACCEL = 1800;
   private readonly IMPULSE_DECAY = 4;
 
-  // UI
-  private statusText!: Phaser.GameObjects.Text;
-  private debugText!: Phaser.GameObjects.Text;
-  private controllerConnected = false;
-  private qrCode?: QRCodeDisplay;
-  private readonly remoteJumpButton = 0;
-  private remoteGamepad?: RemoteGamepadManager;
-
-  private debugDiv!: HTMLDivElement;
-
   constructor() {
     super({ key: 'GameScene' });
     this.room = this.getRoomFromURL();
@@ -45,70 +53,44 @@ export class GameScene extends Phaser.Scene {
   }
 
   private getControllerURL(): string {
-    // Check if CLOUDFLARE_TUNNEL_URL is set in environment
     const tunnelUrl = import.meta.env.VITE_CONTROLLER_URL;
     const wsPort = import.meta.env.VITE_WS_PORT || '3001';
-    
     if (tunnelUrl) {
-      // Use provided tunnel URL
       return `${tunnelUrl}?room=${this.room}`;
     }
-    
-    // Check if we're on https (likely using tunnel)
     if (window.location.protocol === 'https:') {
-      // Try to construct controller URL from current host
       const host = window.location.hostname;
       if (host.includes('trycloudflare.com')) {
-        // We're on Cloudflare tunnel, but we need the controller tunnel URL
-        // This should be set via environment variable
         console.warn('[Game] Running on Cloudflare but no VITE_CONTROLLER_URL set');
-        return `${window.location.origin.replace(':3003', ':'+wsPort)}?room=${this.room}`;
+        return `${window.location.origin.replace(':3003', ':' + wsPort)}?room=${this.room}`;
       } else if (host.includes('serveousercontent.com')) {
-        // We're on Serveo tunnel, but we need the controller tunnel URL
         console.warn('[Game] Running on Cloudflare but no VITE_CONTROLLER_URL set');
-        return `${window.location.origin.replace(':3003', ':'+wsPort)}/controller?room=${this.room}`;
+        return `${window.location.origin.replace(':3003', ':' + wsPort)}/controller?room=${this.room}`;
       }
-      // HTTPS on local network (mkcert)
       return `${window.location.protocol}//${window.location.hostname}:3003?room=${this.room}`;
     }
-    
-    // Fallback to HTTP (development)
     return `http://${window.location.hostname}:3003?room=${this.room}`;
   }
 
   create() {
-    // Background
     this.cameras.main.setBackgroundColor('#87CEEB');
+    const width = this.scale.width;
+    const height = this.scale.height;
 
-    // Platforms
-    this.platforms = this.physics.add.staticGroup();
+    this.platformSegments = this.physics.add.staticGroup();
+    this.levels = [];
+    this.createLevelLayout();
 
-    // Ground
-    const ground = this.add.rectangle(400, 568, 800, 64, 0x6b8e23);
-    this.platforms.add(ground);
-
-    // Platform 1
-    const platform1 = this.add.rectangle(600, 400, 200, 32, 0x8b4513);
-    this.platforms.add(platform1);
-
-    // Platform 2
-    const platform2 = this.add.rectangle(200, 300, 200, 32, 0x8b4513);
-    this.platforms.add(platform2);
-
-    // Player
-    this.player = this.physics.add.sprite(100, 450, '');
+    const spawnY = this.levels[0]?.y ?? height * 0.35;
+    this.player = this.physics.add.sprite(100, spawnY - 40, '');
     this.player.setDisplaySize(32, 48);
     this.player.setTint(0xff0000);
     this.player.setBounce(0.1);
     this.player.setCollideWorldBounds(true);
+    this.physics.add.collider(this.player, this.platformSegments);
 
-    // Physics
-    this.physics.add.collider(this.player, this.platforms);
-
-    // Keyboard fallback
     this.cursors = this.input.keyboard!.createCursorKeys();
 
-    // UI
     this.statusText = this.add
       .text(10, 10, `Room: ${this.room}\nController: Waiting...`, {
         fontSize: '18px',
@@ -119,36 +101,56 @@ export class GameScene extends Phaser.Scene {
       .setScrollFactor(0)
       .setDepth(100);
 
-    this.debugText = this.add
-      .text(10, 100, '', {
-        fontSize: '14px',
-        color: '#000',
-        backgroundColor: '#fff',
-        padding: { x: 10, y: 5 },
+    this.progressText = this.add
+      .text(10, 60, `Levels dropped: 0/${this.levelCount}`, {
+        fontSize: '16px',
+        color: '#222',
+        backgroundColor: '#f5f5f5',
+        padding: { x: 10, y: 6 },
       })
       .setScrollFactor(0)
       .setDepth(100);
 
-    this.debugDiv = document.createElement('div');
-    this.debugDiv.style.position = 'absolute';
-    this.debugDiv.style.top = '10px';
-    this.debugDiv.style.left = '10px';
-    this.debugDiv.style.color = 'black';
-    this.debugDiv.style.backgroundColor = 'white';
-    this.debugDiv.style.padding = '10px';
-    this.debugDiv.style.fontFamily = 'monospace';
-    this.debugDiv.style.whiteSpace = 'pre';
-    this.debugDiv.style.zIndex = '1000';
-    this.debugDiv.style.border = '1px solid gray';
-    document.body.appendChild(this.debugDiv);
+    this.finalMessage = this.add
+      .text(width / 2, 45, 'Jump through the moving gaps', {
+        fontSize: '18px',
+        color: '#000',
+        backgroundColor: '#ffffff',
+        padding: { x: 12, y: 6 },
+      })
+      .setOrigin(0.5, 0.5)
+      .setDepth(102);
 
-    // Get controller URL from environment or generate from current location
+    this.debugText = this.add
+      .text(10, 120, '', {
+        fontSize: '14px',
+        color: '#000',
+        backgroundColor: '#ffffff',
+        padding: { x: 10, y: 6 },
+      })
+      .setScrollFactor(0)
+      .setDepth(100);
+
+    this.add
+      .rectangle(width / 2, height - 40, 260, 32, 0x2ecc71)
+      .setOrigin(0.5, 0.5)
+      .setDepth(0)
+      .setAlpha(0.35);
+
+    this.add
+      .text(width / 2, height - 40, 'FINAL GOAL', {
+        fontSize: '16px',
+        color: '#004000',
+        fontStyle: 'bold',
+      })
+      .setOrigin(0.5, 0.5)
+      .setDepth(101);
+
     const controllerUrl = this.getControllerURL();
-    
+
     // Create QR code
     this.qrCode = new QRCodeDisplay(controllerUrl);
 
-    // Show controller URL on screen (for reference)
     this.add
       .text(400, 50, `Controller URL:\n${controllerUrl}`, {
         fontSize: '12px',
@@ -206,17 +208,7 @@ export class GameScene extends Phaser.Scene {
         setInterval(() => {
           const pad1 = this.input.gamepad?.pad1 as any;
           if (pad1) {
-            padPanel.setText(`Pad1: plugin id=${pad1.id} index=${pad1.index} buttons=${pad1.buttons?.length}`);
-            this.debugDiv.innerText = `Pad1 Debug Info:\n` +
-              `ID: ${pad1.id}\n` +
-              `Index: ${pad1.index}\n` +
-              `Buttons: ${pad1.buttons.length}\n` +
-              `Axes: ${pad1.axes.length}\n` +
-              `Axes State:\n${pad1.axes.map((a: Phaser.Input.Gamepad.Axis, i: number) => `  [${i}]: value=${a.getValue()}, threshold=${a.threshold}`).join('\n')}\n` +
-              `Connected: ${pad1.connected}\n` +
-              `Mapping: ${pad1.mapping}\n` +
-              `Buttons State:\n${pad1.buttons.map((b: any, i: number) => `  [${i}]: pressed=${b.pressed} value=${b.value}`).join('\n')}\n` +
-              ``;
+            padPanel.setText(`Pad1: plugin id=${pad1.id} index=${pad1.index} buttons=${pad1.buttons?.length || 0} axes=${pad1.axes?.length || 0}`);
           }
         }, 250);
       });
@@ -237,7 +229,17 @@ export class GameScene extends Phaser.Scene {
       onJump: () => {
         console.log('Jump command received');
         this.jumpPressed = true;
-        this.remoteGamepad?.pulseButton(this.remoteJumpButton);
+        if (this.remoteGamepad) {
+          if (!this.remoteGamepad['connected']) {
+            // ensure it's connected so setButton will operate on a valid pad state
+            try {
+              this.remoteGamepad.connect();
+            } catch (err) {
+              console.warn('[Game] failed to auto-connect remoteGamepad', err);
+            }
+          }
+          this.remoteGamepad.pulseButton(this.remoteJumpButton);
+        }
       },
       onMove: (msg) => {
         console.log('Received move message:', msg);
@@ -305,18 +307,123 @@ export class GameScene extends Phaser.Scene {
       this.pendingImpulseX = Math.min(0, this.pendingImpulseX + decay);
     }
 
-    this.debugText.setText(
-      `Stick X: ${this.stickX.toFixed(2)}\n` +
-        `Stick Y: ${this.stickY.toFixed(2)}\n` +
-        `Beta raw: ${Math.round(this.lastMoveBeta)}°\n` +
-        `Gamma raw: ${Math.round(this.lastMoveGamma)}°\n` +
-        `Impulse: ${this.lastMoveImpulseStrength.toFixed(2)}\n` +
-        `Gamma axis: ${this.gammaEnabled ? 'Enabled' : 'Disabled'}\n` +
-        `Player X: ${Math.round(this.player.x)}\n` +
-        `Player Y: ${Math.round(this.player.y)}\n` +
-        `On Ground: ${onGround}`
-    );
+    this.updateMovingGaps(deltaSec);
+    this.updateLevelProgress();
+    this.updateDebugText();
 
+  }
+
+  private createLevelLayout() {
+    const width = this.scale.width;
+    const startY = 140;
+    const spacing = 95;
+    for (let i = 0; i < this.levelCount; i += 1) {
+      const y = startY + i * spacing;
+      const gapWidth = Phaser.Math.Clamp(this.gapWidthBase - i * 18, 70, this.gapWidthBase);
+      const halfGap = gapWidth / 2;
+      const minCenter = halfGap + 24;
+      const maxCenter = width - halfGap - 24;
+      const gapCenter = Phaser.Math.Between(minCenter, maxCenter);
+      const { left, right } = this.createLevelSegments(y, gapCenter, gapWidth);
+      this.levels.push({
+        y,
+        gapWidth,
+        gapCenter,
+        speed: this.gapSpeedBase + i * 35,
+        direction: i % 2 === 0 ? 1 : -1,
+        left,
+        right,
+      });
+    }
+  }
+
+  private createLevelSegments(y: number, gapCenter: number, gapWidth: number) {
+    const width = this.scale.width;
+    const halfGap = gapWidth / 2;
+    const leftWidth = Math.max(0, gapCenter - halfGap);
+    const rightX = gapCenter + halfGap;
+    const rightWidth = Math.max(0, width - rightX);
+    const left = this.add.rectangle(0, y, Math.max(leftWidth, 2), this.platformThickness, 0x8b4513).setOrigin(0, 0.5);
+    const right = this.add.rectangle(rightX, y, Math.max(rightWidth, 2), this.platformThickness, 0x8b4513).setOrigin(0, 0.5);
+    this.physics.add.existing(left, true);
+    this.physics.add.existing(right, true);
+    this.platformSegments.add(left);
+    this.platformSegments.add(right);
+    this.positionPlatformSegment(left, 0, y, leftWidth);
+    this.positionPlatformSegment(right, rightX, y, rightWidth);
+    return { left, right };
+  }
+
+  private positionPlatformSegment(rect: Phaser.GameObjects.Rectangle, x: number, y: number, width: number) {
+    const safeWidth = Math.max(width, 2);
+    rect.setPosition(x, y);
+    rect.setDisplaySize(safeWidth, this.platformThickness);
+    rect.setVisible(width > 2);
+    const body = rect.body as Phaser.Physics.Arcade.StaticBody | undefined;
+    if (body) {
+      body.setSize(safeWidth, this.platformThickness);
+      body.setOffset(0, -this.platformThickness / 2);
+      body.updateFromGameObject();
+    }
+  }
+
+  private updateMovingGaps(deltaSec: number) {
+    const width = this.scale.width;
+    const buffer = 24;
+    this.levels.forEach((level) => {
+      const halfGap = level.gapWidth / 2;
+      level.gapCenter += level.speed * level.direction * deltaSec;
+      const minCenter = halfGap + buffer;
+      const maxCenter = width - halfGap - buffer;
+      if (level.gapCenter <= minCenter) {
+        level.gapCenter = minCenter;
+        level.direction = 1;
+      } else if (level.gapCenter >= maxCenter) {
+        level.gapCenter = maxCenter;
+        level.direction = -1;
+      }
+      this.positionPlatformSegment(level.left, 0, level.y, level.gapCenter - halfGap);
+      this.positionPlatformSegment(level.right, level.gapCenter + halfGap, level.y, width - (level.gapCenter + halfGap));
+    });
+  }
+
+  private updateLevelProgress() {
+    const touched = this.levels.reduce((max, level, index) => {
+      if (this.player.y >= level.y - this.platformThickness) {
+        return Math.max(max, index);
+      }
+      return max;
+    }, -1);
+    if (touched > this.lastLevelTouched) {
+      this.lastLevelTouched = touched;
+      this.levelsDropped = Math.max(0, touched + 1);
+      this.progressText.setText(`Levels dropped: ${this.levelsDropped}/${this.levelCount}`);
+      if (touched === this.levelCount - 1) {
+        this.finalMessage.setText('Final gap below — drop through it!');
+      }
+    }
+    const bottomLevelY = this.levels[this.levels.length - 1]?.y;
+    if (!this.goalReached && bottomLevelY !== undefined && this.player.y > bottomLevelY + 60) {
+      this.goalReached = true;
+      this.finalMessage.setText('Goal reached! ZX Jumping Jack down!');
+      this.finalMessage.setStyle({ backgroundColor: '#00a000', color: '#fff' });
+    }
+  }
+
+  private updateDebugText() {
+    const nextIndex = Math.min(this.levels.length - 1, Math.max(0, this.lastLevelTouched + 1));
+    const nextGap = this.levels[nextIndex];
+    const gapCenterText = nextGap ? Math.round(nextGap.gapCenter).toString() : '—';
+    const gapWidthText = nextGap ? Math.round(nextGap.gapWidth).toString() : '—';
+    const fmt = (v: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '0.00');
+    this.debugText.setText(
+      `Stick X: ${fmt(this.stickX)}\n` +
+        `Stick Y: ${fmt(this.stickY)}\n` +
+        `Levels dropped: ${this.levelsDropped}/${this.levelCount}\n` +
+        `Next gap center: ${gapCenterText}\n` +
+        `Gap width: ${gapWidthText}\n` +
+        `Goal: ${this.goalReached ? 'Achieved' : 'Pursuing'}`
+    );
   }
 
   private updateStatus() {
