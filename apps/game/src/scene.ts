@@ -28,6 +28,18 @@ export class GameScene extends Phaser.Scene {
   private socket!: GameSocket;
   private room: string;
 
+  // UI elements
+  private statusText!: Phaser.GameObjects.Text;
+  private progressText!: Phaser.GameObjects.Text;
+  private finalMessage!: Phaser.GameObjects.Text;
+  private debugText!: Phaser.GameObjects.Text;
+  private qrCode?: QRCodeDisplay;
+
+  // Remote gamepad
+  private remoteGamepad?: RemoteGamepadManager;
+  private readonly remoteJumpButton = 0;
+  private controllerConnected = false;
+
   // Controller input state (ensure defaults so debug code is safe)
   private stickX = 0;
   private stickY = 0;
@@ -146,11 +158,13 @@ export class GameScene extends Phaser.Scene {
       .setOrigin(0.5, 0.5)
       .setDepth(101);
 
+    // Get controller URL from environment or generate from current location
     const controllerUrl = this.getControllerURL();
 
     // Create QR code
     this.qrCode = new QRCodeDisplay(controllerUrl);
 
+    // Show controller URL on screen (for reference)
     this.add
       .text(400, 50, `Controller URL:\n${controllerUrl}`, {
         fontSize: '12px',
@@ -209,6 +223,18 @@ export class GameScene extends Phaser.Scene {
           const pad1 = this.input.gamepad?.pad1 as any;
           if (pad1) {
             padPanel.setText(`Pad1: plugin id=${pad1.id} index=${pad1.index} buttons=${pad1.buttons?.length || 0} axes=${pad1.axes?.length || 0}`);
+
+            // padPanel.setText(`Pad1: plugin id=${pad1.id} index=${pad1.index} buttons=${pad1.buttons?.length}`);
+          //   this.debugDiv.innerText = `Pad1 Debug Info:\n` +
+          //     `ID: ${pad1.id}\n` +
+          //     `Index: ${pad1.index}\n` +
+          //     `Buttons: ${pad1.buttons.length}\n` +
+          //     `Axes: ${pad1.axes.length}\n` +
+          //     `Axes State:\n${pad1.axes.map((a: Phaser.Input.Gamepad.Axis, i: number) => `  [${i}]: value=${a.getValue()}, threshold=${a.threshold}`).join('\n')}\n` +
+          //     `Connected: ${pad1.connected}\n` +
+          //     `Mapping: ${pad1.mapping}\n` +
+          //     `Buttons State:\n${pad1.buttons.map((b: any, i: number) => `  [${i}]: pressed=${b.pressed} value=${b.value}`).join('\n')}\n` +
+          //     ``;
           }
         }, 250);
       });
@@ -230,7 +256,7 @@ export class GameScene extends Phaser.Scene {
         console.log('Jump command received');
         this.jumpPressed = true;
         if (this.remoteGamepad) {
-          if (!this.remoteGamepad['connected']) {
+          if (!this.remoteGamepad.isConnected()) {
             // ensure it's connected so setButton will operate on a valid pad state
             try {
               this.remoteGamepad.connect();
@@ -414,16 +440,20 @@ export class GameScene extends Phaser.Scene {
     const nextIndex = Math.min(this.levels.length - 1, Math.max(0, this.lastLevelTouched + 1));
     const nextGap = this.levels[nextIndex];
     const gapCenterText = nextGap ? Math.round(nextGap.gapCenter).toString() : '—';
-    const gapWidthText = nextGap ? Math.round(nextGap.gapWidth).toString() : '—';
-    const fmt = (v: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '0.00');
-    this.debugText.setText(
-      `Stick X: ${fmt(this.stickX)}\n` +
-        `Stick Y: ${fmt(this.stickY)}\n` +
-        `Levels dropped: ${this.levelsDropped}/${this.levelCount}\n` +
-        `Next gap center: ${gapCenterText}\n` +
-        `Gap width: ${gapWidthText}\n` +
-        `Goal: ${this.goalReached ? 'Achieved' : 'Pursuing'}`
-    );
+      const gapWidthText = nextGap ? Math.round(nextGap.gapWidth).toString() : '—';
+      // include lastMove* fields so TS knows they are used for debugging
+      const moveInfo = `Impulse: ${this.lastMoveImpulseStrength.toFixed(2)} Beta: ${Math.round(this.lastMoveBeta)} Gamma: ${Math.round(this.lastMoveGamma)}`;
+      const fmt = (v: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '0.00');
+      this.debugText.setText(
+        `Stick X: ${fmt(this.stickX)}\n` +
+          `Stick Y: ${fmt(this.stickY)}\n` +
+          `Levels dropped: ${this.levelsDropped}/${this.levelCount}\n` +
+          `Next gap center: ${gapCenterText}\n` +
+          `Gap width: ${gapWidthText}\n` +
+          `${moveInfo}\n` +
+          `Gamma axis: ${this.gammaEnabled ? 'Enabled' : 'Disabled'}\n` +
+          `Goal: ${this.goalReached ? 'Achieved' : 'Pursuing'}`
+      );
   }
 
   private updateStatus() {

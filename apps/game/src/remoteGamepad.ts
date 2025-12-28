@@ -55,6 +55,10 @@ export class RemoteGamepadManager {
     this.scene.events.once('destroy', this.destroy, this);
   }
 
+  isConnected(): boolean {
+    return this.connected;
+  }
+
   connect() {
     if (this.connected) {
       return;
