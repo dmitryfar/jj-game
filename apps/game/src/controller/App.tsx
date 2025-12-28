@@ -1,5 +1,8 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { Message, MoveMessage, GamepadButtonMessage } from './types';
+import * as Emulation from './emulation';
+
+Emulation; // ensure module is loaded
 
 const WS_PROTOCOL = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 var WS_HOST = window.location.hostname;
@@ -19,9 +22,10 @@ if (window.location.hostname === 'localhost' || /\d{1,3}(\.\d{1,3}){3}/.test(win
 // WS_PORT && (url.port = WS_PORT);
 const WS_URL = /*import.meta.env.VITE_WS_URL ||*/ `${WS_PROTOCOL}//${WS_HOST}${WS_PORT? ':' + WS_PORT : ''}`;
 const GAMMA_STORAGE_KEY = 'jj-controller-use-gamma';
-
-
 const GESTURE_CONFIG_STORAGE_KEY = 'jj-controller-gesture-config';
+
+const INTERVAL_TYPE = 'thresholded'; // 'thresholded' | 'simple';
+
 
 const BUTTON_OPTIONS = [
   { label: 'A (0)', value: 0 },
@@ -364,6 +368,7 @@ export default function App() {
 
   const handleOrientation = useCallback(
     (event: DeviceOrientationEvent) => {
+      // TODO: display orientation status to user
       const alpha = event.alpha || 0;
       const beta = event.beta || 0;
       const gamma = event.gamma || 0;
@@ -380,7 +385,8 @@ export default function App() {
   );
 
   const handleMotion = useCallback((event: DeviceMotionEvent) => {
-    const acc = event.acceleration;
+    const acc = event.acceleration ?? event.accelerationIncludingGravity;
+
     if (acc) {
       const ax = acc.x || 0;
       const ay = acc.y || 0;
@@ -524,14 +530,40 @@ export default function App() {
     lastMoveRef.current = now;
   }, [sensorsEnabled, sendMove, stick.x, stick.y, sensorData.beta, sensorData.gamma]);
 
+  const lastSentRef = useRef({ x: 0, y: 0 });
   useEffect(() => {
     if (!connected || !sensorsEnabled) return;
 
-    const interval = setInterval(() => {
-      const msg: Message = { t: 'stick', x: stick.x, y: stick.y, ts: Date.now() };
-      wsRef.current?.send(JSON.stringify(msg));
-      sendCountRef.current++;
-    }, 33);
+    
+    var interval : NodeJS.Timeout;
+    (INTERVAL_TYPE == 'simple')
+      ? (interval = setInterval(() => {
+        const msg: Message = { t: 'stick', x: stick.x, y: stick.y, ts: Date.now() };
+        wsRef.current?.send(JSON.stringify(msg));
+        sendCountRef.current++;
+      }, 33))
+      :
+      (interval = setInterval(() => {
+        const s = stickRef.current;
+
+        // deadzone + порог
+        const dz = 0.05;
+        const x = Math.abs(s.x) < dz ? 0 : s.x;
+        const y = Math.abs(s.y) < dz ? 0 : s.y;
+
+        const last = lastSentRef.current;
+        const eps = 0.01; // минимальное изменение, чтобы слать
+
+        if (Math.abs(x - last.x) < eps && Math.abs(y - last.y) < eps) return;
+
+        lastSentRef.current = { x, y };
+        
+        // const msg: Message = { t: 'stick', x: stick.x, y: stick.y, ts: Date.now() };
+        const msg: Message = { t: "stick", x, y, ts: Date.now() };
+        wsRef.current?.send(JSON.stringify(msg));
+        sendCountRef.current++;
+      }, 33));
+    
 
     return () => clearInterval(interval);
   }, [connected, sensorsEnabled, stick]);
