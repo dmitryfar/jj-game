@@ -79,7 +79,7 @@ mkdir certs
 ipconfig  # Найдите IPv4 адрес (например 192.168.1.100)
 
 # Создайте сертификаты
-mkcert -cert-file certs/cert.pem -key-file certs/key.pem localhost 192.168.1.100
+mkcert -cert-file certs/cert.pem -key-file certs/key.pem localhost 192.168.1.35 jj-server.serveousercontent.com
 
 # Перезапустите серверы
 # Ctrl+C в каждом терминале, затем снова npm run dev

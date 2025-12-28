@@ -68,6 +68,7 @@ mkdir certs
 
 # Generate certificate for localhost and your local IP
 mkcert -cert-file certs/cert.pem -key-file certs/key.pem localhost 192.168.1.100
+mkcert -cert-file certs/cert.pem -key-file certs/key.pem localhost 192.168.1.35 jj-server.serveousercontent.com
 
 # Replace 192.168.1.100 with YOUR actual local IP
 ```

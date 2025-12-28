@@ -5,16 +5,19 @@ const WS_PROTOCOL = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 var WS_HOST = window.location.hostname;
 if (window.location.hostname === 'localhost') {
   WS_HOST = 'localhost';
+} if (/\d{1,3}(\.\d{1,3}){3}/.test(window.location.hostname)) {
+  WS_HOST = window.location.hostname;
 } else {
   WS_HOST = import.meta.env.VITE_TUNNEL_SERVER_WS_HOST || window.location.hostname;
 }
-var WS_PORT = '3001';
-if (window.location.hostname === 'localhost') {
+var WS_PORT = null;
+if (window.location.hostname === 'localhost' || /\d{1,3}(\.\d{1,3}){3}/.test(window.location.hostname)) {
   WS_PORT = import.meta.env.VITE_WS_PORT || '3001';
 } else {
   // WS_PORT = import.meta.env.VITE_TUNNEL_SERVER_WS_PORT || window.location.port || '3001';
 }
-const WS_URL = import.meta.env.VITE_WS_URL || `${WS_PROTOCOL}//${WS_HOST}:${WS_PORT}`;
+// WS_PORT && (url.port = WS_PORT);
+const WS_URL = /*import.meta.env.VITE_WS_URL ||*/ `${WS_PROTOCOL}//${WS_HOST}${WS_PORT? ':' + WS_PORT : ''}`;
 const GAMMA_STORAGE_KEY = 'jj-controller-use-gamma';
 
 
