@@ -24,7 +24,7 @@ const WS_URL = /*import.meta.env.VITE_WS_URL ||*/ `${WS_PROTOCOL}//${WS_HOST}${W
 const GAMMA_STORAGE_KEY = 'jj-controller-use-gamma';
 const GESTURE_CONFIG_STORAGE_KEY = 'jj-controller-gesture-config';
 
-const INTERVAL_TYPE = 'thresholded'; // 'thresholded' | 'simple';
+const INTERVAL_TYPE: 'thresholded' | 'simple' = 'thresholded';
 
 
 const BUTTON_OPTIONS = [
