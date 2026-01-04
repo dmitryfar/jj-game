@@ -15,7 +15,7 @@ import { RemoteGamepadManager } from './remoteGamepad';
  * - 6 lives
  */
 
-type GameMode = 'MENU' | 'PLAY' | 'STUN' | 'JUMPING' | 'FALLING' | 'TRANSITION' | 'GAMEOVER' | 'WIN';
+type GameMode = 'MENU' | 'PLAY' | 'STUN' | 'JUMPING' | 'FALLING' | 'BONKING' | 'TRANSITION' | 'GAMEOVER' | 'WIN';
 
 interface Hole {
   id: number;
@@ -27,8 +27,10 @@ interface Hole {
 
 export class GameScene extends Phaser.Scene {
   // === ZX Spectrum authentic constants ===
-  private readonly ROW_COUNT = 8;
+  private readonly ROW_COUNT = 8;        // 0-6 = platforms, 7 = ground
+  private readonly GROUND_ROW = 7;       // bottom row is ground (no platform)
   private readonly HOLES_PER_STAGE_BASE = 5;
+  private readonly MAX_HOLES = 20;       // max holes before they stop spawning
   private readonly PLATFORM_THICKNESS = 10;
   private readonly TOP_MARGIN = 80;
   private readonly BOTTOM_MARGIN = 60;
@@ -66,7 +68,7 @@ export class GameScene extends Phaser.Scene {
   private holes: Hole[] = [];
 
   // === Graphics ===
-  private playerSprite!: Phaser.GameObjects.Rectangle;
+  private playerSprite!: Phaser.GameObjects.Sprite;
   private platformGraphics!: Phaser.GameObjects.Graphics;
 
   // === Inputs ===
@@ -125,14 +127,16 @@ export class GameScene extends Phaser.Scene {
 
     this.platformGraphics = this.add.graphics();
 
+    // Create player sprite texture
+    this.createPlayerTexture();
+
     this.playerX = width / 2;
-    this.playerSprite = this.add.rectangle(
+    this.playerSprite = this.add.sprite(
       this.playerX,
       this.getPlayerY(),
-      this.PLAYER_W,
-      this.PLAYER_H,
-      0xff0000
+      'jack'
     );
+    this.playerSprite.setDisplaySize(this.PLAYER_W, this.PLAYER_H);
 
     this.cursors = this.input.keyboard!.createCursorKeys();
 
@@ -189,6 +193,55 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
+  private createPlayerTexture() {
+    // ZX Spectrum style Jack character
+    // Simple pixel art: head, body, legs
+    if (this.textures.exists('jack')) return;
+
+    const g = this.make.graphics({ x: 0, y: 0 });
+    const w = 16;
+    const h = 24;
+
+    // Body (yellow like ZX original)
+    g.fillStyle(0xffff00, 1);
+    g.fillRect(4, 6, 8, 10); // torso
+
+    // Head (yellow)
+    g.fillStyle(0xffff00, 1);
+    g.fillRect(5, 0, 6, 6);
+
+    // Legs (yellow)
+    g.fillRect(4, 16, 3, 8); // left leg
+    g.fillRect(9, 16, 3, 8); // right leg
+
+    // Arms
+    g.fillRect(0, 8, 4, 3); // left arm
+    g.fillRect(12, 8, 4, 3); // right arm
+
+    // Eyes (black)
+    g.fillStyle(0x000000, 1);
+    g.fillRect(6, 2, 2, 2);
+    g.fillRect(9, 2, 2, 2);
+
+    g.generateTexture('jack', w, h);
+    g.destroy();
+
+    // Create stunned texture (blue tint)
+    const gs = this.make.graphics({ x: 0, y: 0 });
+    gs.fillStyle(0x0000ff, 1);
+    gs.fillRect(4, 6, 8, 10);
+    gs.fillRect(5, 0, 6, 6);
+    gs.fillRect(4, 16, 3, 8);
+    gs.fillRect(9, 16, 3, 8);
+    gs.fillRect(0, 8, 4, 3);
+    gs.fillRect(12, 8, 4, 3);
+    gs.fillStyle(0xffffff, 1);
+    gs.fillRect(6, 2, 2, 2);
+    gs.fillRect(9, 2, 2, 2);
+    gs.generateTexture('jack_stun', w, h);
+    gs.destroy();
+  }
+
   private getPlayerY(): number {
     return this.rowYs[this.playerRow] - this.PLAYER_H / 2 - this.PLATFORM_THICKNESS / 2;
   }
@@ -214,6 +267,9 @@ export class GameScene extends Phaser.Scene {
       case 'FALLING':
         this.updateFallAnimation();
         break;
+      case 'BONKING':
+        this.updateBonkAnimation();
+        break;
       case 'STUN':
         this.updateStun();
         this.updatePlayerSprite();
@@ -237,7 +293,8 @@ export class GameScene extends Phaser.Scene {
     const speed = this.BASE_HOLE_SPEED + (this.stage - 1) * this.HOLE_SPEED_PER_STAGE;
 
     for (let i = 0; i < numHoles; i++) {
-      const row = 1 + (i % (this.ROW_COUNT - 1));
+      // Holes on rows 0-6 only (not on ground row 7)
+      const row = i % this.GROUND_ROW;
       this.holes.push({
         id: i,
         row,
@@ -248,16 +305,42 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
+  private spawnNewHole() {
+    if (this.holes.length >= this.MAX_HOLES) return;
+
+    const width = this.scale.width;
+    const speed = this.BASE_HOLE_SPEED + (this.stage - 1) * this.HOLE_SPEED_PER_STAGE;
+
+    // Spawn hole near player's row (above or same level)
+    const targetRow = Math.max(0, this.playerRow - Phaser.Math.Between(0, 2));
+    if (targetRow >= this.GROUND_ROW) return; // no holes on ground
+
+    this.holes.push({
+      id: this.holes.length,
+      row: targetRow,
+      x: Phaser.Math.Between(50, width - 50),
+      speed: speed + Phaser.Math.Between(-15, 25),
+      direction: (Phaser.Math.Between(0, 1) === 0 ? 1 : -1) as 1 | -1,
+    });
+  }
+
   private updateHoles(dt: number) {
     const width = this.scale.width;
 
     for (const hole of this.holes) {
       hole.x += hole.speed * hole.direction * dt;
 
-      if (hole.x < -this.HOLE_WIDTH / 2) {
-        hole.x = width + this.HOLE_WIDTH / 2;
-      } else if (hole.x > width + this.HOLE_WIDTH / 2) {
+      // ZX authentic wrap: holes change rows when wrapping!
+      // Moving RIGHT (direction=1): wrap to LEFT side, go DOWN one row
+      // Moving LEFT (direction=-1): wrap to RIGHT side, go UP one row
+      // Holes only on rows 0-6 (GROUND_ROW-1)
+      if (hole.direction === 1 && hole.x > width + this.HOLE_WIDTH / 2) {
         hole.x = -this.HOLE_WIDTH / 2;
+        hole.row = (hole.row + 1) % this.GROUND_ROW; // go DOWN, wrap to 0
+      } else if (hole.direction === -1 && hole.x < -this.HOLE_WIDTH / 2) {
+        hole.x = width + this.HOLE_WIDTH / 2;
+        hole.row = hole.row - 1; // go UP
+        if (hole.row < 0) hole.row = this.GROUND_ROW - 1; // wrap to row 6
       }
     }
   }
@@ -269,7 +352,8 @@ export class GameScene extends Phaser.Scene {
 
     g.fillStyle(0xff00ff, 1);
 
-    for (let row = 0; row < this.ROW_COUNT; row++) {
+    // Draw platforms on rows 0-6 only (not ground row 7)
+    for (let row = 0; row < this.GROUND_ROW; row++) {
       const y = this.rowYs[row];
       const rowHoles = this.holes.filter(h => h.row === row).sort((a, b) => a.x - b.x);
 
@@ -290,6 +374,10 @@ export class GameScene extends Phaser.Scene {
         }
       }
     }
+
+    // Draw ground line (row 7) - just a thin line
+    g.fillStyle(0x00ff00, 1);
+    g.fillRect(0, this.rowYs[this.GROUND_ROW], width, 2);
 
     const topY = this.rowYs[0] - 35;
     const flash = (Math.floor(this.time.now / 250) % 2 === 0) ? 0x00ff00 : 0x008800;
@@ -320,20 +408,29 @@ export class GameScene extends Phaser.Scene {
       this.playerX = 0;
     }
 
-    const jumpKey = this.cursors.up?.isDown || this.cursors.space?.isDown;
-    if (jumpKey) this.jumpPressed = true;
-
-    if (this.jumpPressed) {
+    // Jump input - check directly every frame
+    const upKey = this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.UP);
+    const spaceKey = this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
+    
+    if (Phaser.Input.Keyboard.JustDown(upKey!) || Phaser.Input.Keyboard.JustDown(spaceKey!) || this.jumpPressed) {
       this.jumpPressed = false;
       this.tryJump();
     }
   }
 
   private tryJump() {
+    // Every jump attempt spawns a new hole (ZX authentic)
+    this.spawnNewHole();
+
     const holeAbove = this.findHoleAbove();
     if (holeAbove && this.playerRow > 0) {
       this.startJumpUp();
+    } else if (this.playerRow > 0) {
+      // No hole - bonk head on platform above!
+      this.startBonk();
     }
+    // At row 0 with hole = escape (handled in jump animation)
+    // At row 0 without hole = nothing happens
   }
 
   private findHoleAbove(): Hole | null {
@@ -381,6 +478,9 @@ export class GameScene extends Phaser.Scene {
   // ===================== COLLISIONS =====================
 
   private checkHoleCollisions() {
+    // No holes on ground row
+    if (this.playerRow >= this.GROUND_ROW) return;
+
     const currentHoles = this.holes.filter(h => h.row === this.playerRow);
     const fallZone = this.HOLE_WIDTH / 2 - 8;
 
@@ -393,11 +493,6 @@ export class GameScene extends Phaser.Scene {
   }
 
   private startFall() {
-    if (this.playerRow >= this.ROW_COUNT - 1) {
-      this.startStun();
-      return;
-    }
-
     this.mode = 'FALLING';
     this.jumpStartTime = this.time.now;
     this.jumpStartY = this.getPlayerY();
@@ -415,23 +510,68 @@ export class GameScene extends Phaser.Scene {
 
     if (progress >= 1) {
       this.playerRow = this.jumpTargetRow;
-      this.startStun();
+      // Fell to ground = lose life + stun
+      if (this.playerRow >= this.GROUND_ROW) {
+        this.loseLife();
+      } else {
+        this.startStun();
+      }
     }
   }
 
   private startStun() {
     this.mode = 'STUN';
     this.stunEndTime = this.time.now + this.STUN_MS;
-    this.playerSprite.setFillStyle(0x0000ff);
+    this.playerSprite.setTexture('jack_stun');
   }
 
   private updateStun() {
     const flash = Math.floor(this.time.now / 100) % 2 === 0;
-    this.playerSprite.setFillStyle(flash ? 0x0000ff : 0xff0000);
+    this.playerSprite.setTexture(flash ? 'jack_stun' : 'jack');
+
+    // While stunned, if a hole passes over, fall through!
+    if (this.playerRow < this.GROUND_ROW) {
+      const currentHoles = this.holes.filter(h => h.row === this.playerRow);
+      const fallZone = this.HOLE_WIDTH / 2 - 8;
+      for (const hole of currentHoles) {
+        if (Math.abs(hole.x - this.playerX) < fallZone) {
+          this.startFall();
+          return;
+        }
+      }
+    }
 
     if (this.time.now >= this.stunEndTime) {
-      this.playerSprite.setFillStyle(0xff0000);
+      this.playerSprite.setTexture('jack');
       this.mode = 'PLAY';
+    }
+  }
+
+  // Bonk head on platform (no hole above)
+  private startBonk() {
+    this.mode = 'BONKING';
+    this.jumpStartTime = this.time.now;
+    this.jumpStartY = this.getPlayerY();
+  }
+
+  private updateBonkAnimation() {
+    const totalTime = this.JUMP_MS * 2; // up and down
+    const progress = Math.min((this.time.now - this.jumpStartTime) / totalTime, 1);
+
+    // Jump up halfway, then fall back
+    const jumpHeight = 25; // less than full jump
+    const y = this.jumpStartY - Math.sin(progress * Math.PI) * jumpHeight;
+
+    this.playerSprite.setY(y);
+    this.playerSprite.setX(this.playerX);
+
+    if (progress >= 1) {
+      // Bonk complete - if on ground, lose life, otherwise just stun
+      if (this.playerRow >= this.GROUND_ROW) {
+        this.loseLife();
+      } else {
+        this.startStun();
+      }
     }
   }
 
@@ -464,8 +604,28 @@ export class GameScene extends Phaser.Scene {
   private respawnPlayer() {
     this.playerRow = this.ROW_COUNT - 1;
     this.playerX = this.scale.width / 2;
-    this.playerSprite.setFillStyle(0xff0000);
+    this.playerSprite.setTexture('jack');
     this.updatePlayerSprite();
+  }
+
+  private loseLife() {
+    this.lives--;
+    
+    if (this.lives <= 0) {
+      this.mode = 'GAMEOVER';
+      if (this.score > this.hiScore) this.hiScore = this.score;
+      this.showMessage('GAME OVER\\n\\nPress ENTER');
+      return;
+    }
+
+    // Flash screen red
+    this.cameras.main.flash(200, 255, 0, 0);
+    this.mode = 'TRANSITION';
+
+    this.time.delayedCall(300, () => {
+      this.respawnPlayer();
+      this.mode = 'PLAY';
+    });
   }
 
   private showMessage(text: string) {
