@@ -3,56 +3,92 @@ import { GameSocket } from './socket';
 import { QRCodeDisplay } from './qrcode';
 import { RemoteGamepadManager } from './remoteGamepad';
 
-interface LevelGap {
-  y: number;
-  gapWidth: number;
-  gapCenter: number;
+/**
+ * JUMPING JACK - Authentic ZX Spectrum remake
+ *
+ * Original mechanics:
+ * - 8 horizontal platform rows with moving holes
+ * - Player walks LEFT/RIGHT with screen wrap-around
+ * - Jump UP through a hole = climb one level
+ * - Hole passes OVER player = fall down + stun
+ * - Goal: reach TOP row and jump out
+ * - 6 lives
+ */
+
+type GameMode = 'MENU' | 'PLAY' | 'STUN' | 'JUMPING' | 'FALLING' | 'TRANSITION' | 'GAMEOVER' | 'WIN';
+
+interface Hole {
+  id: number;
+  row: number;    // 0=top, 7=bottom
+  x: number;      // pixel x center
   speed: number;
-  direction: number;
-  left: Phaser.GameObjects.Rectangle;
-  right: Phaser.GameObjects.Rectangle;
+  direction: -1 | 1;
 }
 
 export class GameScene extends Phaser.Scene {
-  private player!: Phaser.Physics.Arcade.Sprite;
-  private platformSegments!: Phaser.Physics.Arcade.StaticGroup;
-  private levels: LevelGap[] = [];
-  private readonly platformThickness = 18;
-  private readonly levelCount = 5;
-  private readonly gapSpeedBase = 90;
-  private readonly gapWidthBase = 190;
-  private lastLevelTouched = -1;
-  private levelsDropped = 0;
-  private goalReached = false;
+  // === ZX Spectrum authentic constants ===
+  private readonly ROW_COUNT = 8;
+  private readonly HOLES_PER_STAGE_BASE = 5;
+  private readonly PLATFORM_THICKNESS = 10;
+  private readonly TOP_MARGIN = 80;
+  private readonly BOTTOM_MARGIN = 60;
+  private readonly PLAYER_W = 20;
+  private readonly PLAYER_H = 26;
+  private readonly HOLE_WIDTH = 52;
+
+  private readonly BASE_HOLE_SPEED = 70;
+  private readonly HOLE_SPEED_PER_STAGE = 12;
+  private readonly PLAYER_SPEED = 200;
+
+  private readonly JUMP_MS = 300;
+  private readonly FALL_MS = 250;
+  private readonly STUN_MS = 1000;
+  private readonly START_LIVES = 6;
+  private readonly MAX_STAGE = 20;
+
+  // === Game state ===
+  private mode: GameMode = 'MENU';
+  private stage = 1;
+  private score = 0;
+  private hiScore = 0;
+  private lives = this.START_LIVES;
+
+  // === Player state (no physics - pure logic) ===
+  private playerRow = 7;
+  private playerX = 0;
+  private jumpStartTime = 0;
+  private jumpStartY = 0;
+  private jumpTargetRow = 0;
+  private stunEndTime = 0;
+
+  // === World ===
+  private rowYs: number[] = [];
+  private holes: Hole[] = [];
+
+  // === Graphics ===
+  private playerSprite!: Phaser.GameObjects.Rectangle;
+  private platformGraphics!: Phaser.GameObjects.Graphics;
+
+  // === Inputs ===
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
+  private jumpPressed = false;
+  private stickX = 0;
+
+  // === Remote controller ===
   private socket!: GameSocket;
   private room: string;
-
-  // UI elements
-  private statusText!: Phaser.GameObjects.Text;
-  private progressText!: Phaser.GameObjects.Text;
-  private finalMessage!: Phaser.GameObjects.Text;
-  private debugText!: Phaser.GameObjects.Text;
+  private controllerConnected = false;
   private qrCode?: QRCodeDisplay;
-
-  // Remote gamepad
   private remoteGamepad?: RemoteGamepadManager;
   private readonly remoteJumpButton = 0;
-  private controllerConnected = false;
 
-  // Controller input state (ensure defaults so debug code is safe)
-  private stickX = 0;
-  private stickY = 0;
-  private jumpPressed = false;
-  private pendingImpulseX = 0;
-  private lastMoveImpulseStrength = 0;
-  private lastMoveBeta = 0;
-  private lastMoveGamma = 0;
-  private gammaEnabled = true;
-  private readonly MAX_HORIZONTAL_SPEED = 260;
-  private readonly BASE_ACCEL = 1100;
-  private readonly IMPULSE_ACCEL = 1800;
-  private readonly IMPULSE_DECAY = 4;
+  // === UI ===
+  private hudText!: Phaser.GameObjects.Text;
+  private livesText!: Phaser.GameObjects.Text;
+  private menuContainer!: Phaser.GameObjects.Container;
+  private statusText!: Phaser.GameObjects.Text;
+  private startHintText!: Phaser.GameObjects.Text;
+  private messageText!: Phaser.GameObjects.Text;
 
   constructor() {
     super({ key: 'GameScene' });
@@ -67,16 +103,13 @@ export class GameScene extends Phaser.Scene {
   private getControllerURL(): string {
     const tunnelUrl = import.meta.env.VITE_CONTROLLER_URL;
     const wsPort = import.meta.env.VITE_WS_PORT || '3001';
-    if (tunnelUrl) {
-      return `${tunnelUrl}?room=${this.room}`;
-    }
+    if (tunnelUrl) return `${tunnelUrl}?room=${this.room}`;
     if (window.location.protocol === 'https:') {
       const host = window.location.hostname;
       if (host.includes('trycloudflare.com')) {
-        console.warn('[Game] Running on Cloudflare but no VITE_CONTROLLER_URL set');
         return `${window.location.origin.replace(':3003', ':' + wsPort)}?room=${this.room}`;
-      } else if (host.includes('serveousercontent.com')) {
-        console.warn('[Game] Running on Cloudflare but no VITE_CONTROLLER_URL set');
+      }
+      if (host.includes('serveousercontent.com')) {
         return `${window.location.origin.replace(':3003', ':' + wsPort)}/controller?room=${this.room}`;
       }
       return `${window.location.protocol}//${window.location.hostname}:3003?room=${this.room}`;
@@ -85,201 +118,46 @@ export class GameScene extends Phaser.Scene {
   }
 
   create() {
-    this.cameras.main.setBackgroundColor('#87CEEB');
     const width = this.scale.width;
-    const height = this.scale.height;
 
-    this.platformSegments = this.physics.add.staticGroup();
-    this.levels = [];
-    this.createLevelLayout();
+    this.cameras.main.setBackgroundColor('#000000');
+    this.buildRows();
 
-    const spawnY = this.levels[0]?.y ?? height * 0.35;
-    this.player = this.physics.add.sprite(100, spawnY - 40, '');
-    this.player.setDisplaySize(32, 48);
-    this.player.setTint(0xff0000);
-    this.player.setBounce(0.1);
-    this.player.setCollideWorldBounds(true);
-    this.physics.add.collider(this.player, this.platformSegments);
+    this.platformGraphics = this.add.graphics();
+
+    this.playerX = width / 2;
+    this.playerSprite = this.add.rectangle(
+      this.playerX,
+      this.getPlayerY(),
+      this.PLAYER_W,
+      this.PLAYER_H,
+      0xff0000
+    );
 
     this.cursors = this.input.keyboard!.createCursorKeys();
 
-    this.statusText = this.add
-      .text(10, 10, `Room: ${this.room}\nController: Waiting...`, {
-        fontSize: '18px',
-        color: '#000',
-        backgroundColor: '#fff',
-        padding: { x: 10, y: 10 },
-      })
-      .setScrollFactor(0)
-      .setDepth(100);
+    this.createHUD();
+    this.createMenuOverlay();
 
-    this.progressText = this.add
-      .text(10, 60, `Levels dropped: 0/${this.levelCount}`, {
-        fontSize: '16px',
-        color: '#222',
-        backgroundColor: '#f5f5f5',
-        padding: { x: 10, y: 6 },
-      })
-      .setScrollFactor(0)
-      .setDepth(100);
-
-    this.finalMessage = this.add
-      .text(width / 2, 45, 'Jump through the moving gaps', {
-        fontSize: '18px',
-        color: '#000',
-        backgroundColor: '#ffffff',
-        padding: { x: 12, y: 6 },
-      })
-      .setOrigin(0.5, 0.5)
-      .setDepth(102);
-
-    this.debugText = this.add
-      .text(10, 120, '', {
-        fontSize: '14px',
-        color: '#000',
-        backgroundColor: '#ffffff',
-        padding: { x: 10, y: 6 },
-      })
-      .setScrollFactor(0)
-      .setDepth(100);
-
-    this.add
-      .rectangle(width / 2, height - 40, 260, 32, 0x2ecc71)
-      .setOrigin(0.5, 0.5)
-      .setDepth(0)
-      .setAlpha(0.35);
-
-    this.add
-      .text(width / 2, height - 40, 'FINAL GOAL', {
-        fontSize: '16px',
-        color: '#004000',
-        fontStyle: 'bold',
-      })
-      .setOrigin(0.5, 0.5)
-      .setDepth(101);
-
-    // Get controller URL from environment or generate from current location
-    const controllerUrl = this.getControllerURL();
-
-    // Create QR code
-    this.qrCode = new QRCodeDisplay(controllerUrl);
-
-    // Show controller URL on screen (for reference)
-    this.add
-      .text(400, 50, `Controller URL:\n${controllerUrl}`, {
-        fontSize: '12px',
-        color: '#000',
-        backgroundColor: '#ffff00',
-        padding: { x: 10, y: 10 },
-        align: 'center',
-      })
-      .setOrigin(0.5)
-      .setScrollFactor(0)
-      .setDepth(100);
-
-    // Debug panel for pad1
-    const padPanel = this.add
-      .text(600, 10, 'Pad1: (none)', {
-        fontSize: '14px',
-        color: '#000',
-        backgroundColor: '#fff',
-        padding: { x: 8, y: 6 },
-        align: 'left',
-      })
-      .setScrollFactor(0)
-      .setDepth(200)
-      .setOrigin(0, 0);
-
-    this.add
-      .text(600, 80, 'Remote pad test', {
-        fontSize: '14px',
-        color: '#fff',
-        backgroundColor: '#007bff',
-        padding: { x: 10, y: 8 },
-      })
-      .setInteractive()
-      .setScrollFactor(0)
-      .setDepth(200)
-      .on('pointerdown', async () => {
-        // Ensure remote pad exists and connect it
-        this.remoteGamepad = this.remoteGamepad || new RemoteGamepadManager(this, { id: 'Phone Controller', buttonCount: 8, axisCount: 4 });
-        this.remoteGamepad.connect();
-
-        // Listen for the Phaser input.gamepad connected event
-        const onConnected = (pad: any) => {
-          padPanel.setText(`Pad1: connected id=${pad.id} index=${pad.index} buttons=${pad.buttons?.length || 0} axes=${pad.axes?.length || 0}`);
-        };
-
-        this.input.gamepad?.once('connected', onConnected);
-
-        // Check navigator.getGamepads()
-        const pads = (navigator.getGamepads && navigator.getGamepads()) || [];
-        const found = pads.find((p: any) => p && p.id && p.id.indexOf('Phone Controller') !== -1);
-        if (found) {
-          padPanel.setText(`Pad1: detected via navigator.getGamepads() id=${found.id} index=${found.index}`);
-        }
-        // Also update after small delay to allow plugin to pick it up
-        setInterval(() => {
-          const pad1 = this.input.gamepad?.pad1 as any;
-          if (pad1) {
-            padPanel.setText(`Pad1: plugin id=${pad1.id} index=${pad1.index} buttons=${pad1.buttons?.length || 0} axes=${pad1.axes?.length || 0}`);
-
-            // padPanel.setText(`Pad1: plugin id=${pad1.id} index=${pad1.index} buttons=${pad1.buttons?.length}`);
-          //   this.debugDiv.innerText = `Pad1 Debug Info:\n` +
-          //     `ID: ${pad1.id}\n` +
-          //     `Index: ${pad1.index}\n` +
-          //     `Buttons: ${pad1.buttons.length}\n` +
-          //     `Axes: ${pad1.axes.length}\n` +
-          //     `Axes State:\n${pad1.axes.map((a: Phaser.Input.Gamepad.Axis, i: number) => `  [${i}]: value=${a.getValue()}, threshold=${a.threshold}`).join('\n')}\n` +
-          //     `Connected: ${pad1.connected}\n` +
-          //     `Mapping: ${pad1.mapping}\n` +
-          //     `Buttons State:\n${pad1.buttons.map((b: any, i: number) => `  [${i}]: pressed=${b.pressed} value=${b.value}`).join('\n')}\n` +
-          //     ``;
-          }
-        }, 250);
-      });
-
-    // Prepare remote gamepad representation
     this.remoteGamepad = new RemoteGamepadManager(this, {
       id: 'Phone Controller',
       buttonCount: 12,
       axisCount: 4,
     });
 
-    // Initialize WebSocket
     this.socket = new GameSocket(this.room, {
-      onStick: (x, y) => {
-        this.stickX = x;
-        this.stickY = y;
+      onStick: (x) => {
+        this.stickX = Phaser.Math.Clamp(x, -1, 1);
       },
       onJump: () => {
-        console.log('Jump command received');
         this.jumpPressed = true;
-        if (this.remoteGamepad) {
-          if (!this.remoteGamepad.isConnected()) {
-            // ensure it's connected so setButton will operate on a valid pad state
-            try {
-              this.remoteGamepad.connect();
-            } catch (err) {
-              console.warn('[Game] failed to auto-connect remoteGamepad', err);
-            }
-          }
+        if (this.remoteGamepad?.isConnected()) {
           this.remoteGamepad.pulseButton(this.remoteJumpButton);
         }
       },
       onMove: (msg) => {
-        console.log('Received move message:', msg);
         this.stickX = Phaser.Math.Clamp(msg.x, -1, 1);
-        this.stickY = Phaser.Math.Clamp(msg.y, -1, 1);
-        this.pendingImpulseX = msg.dx;
-        this.lastMoveImpulseStrength = msg.impulse;
-        this.lastMoveBeta = msg.beta;
-        this.lastMoveGamma = msg.gamma;
-        this.gammaEnabled = msg.useGamma;
-        this.remoteGamepad?.setAxis(0, msg.x);
-        this.remoteGamepad?.setAxis(1, msg.y);
-        this.remoteGamepad?.setAxis(2, Phaser.Math.Clamp(msg.dx, -1, 1));
-        this.remoteGamepad?.setAxis(3, Phaser.Math.Clamp(msg.dy, -1, 1));
+        this.remoteGamepad?.setAxis(0, this.stickX);
       },
       onGamepadButton: (msg) => {
         this.remoteGamepad?.setButton(msg.button, msg.pressed, msg.value);
@@ -287,184 +165,486 @@ export class GameScene extends Phaser.Scene {
       onConnected: () => {
         this.controllerConnected = true;
         this.remoteGamepad?.connect();
-        this.updateStatus();
+        this.updateMenuStatus();
       },
       onDisconnected: () => {
         this.controllerConnected = false;
         this.remoteGamepad?.disconnect();
-        this.updateStatus();
+        this.updateMenuStatus();
       },
     });
-
     this.socket.connect();
+
+    this.enterMenu();
   }
 
-  update() {
-    const onGround = this.player.body!.touching.down;
-    const deltaSec = this.game.loop.delta / 1000;
+  private buildRows() {
+    const h = this.scale.height;
+    const usable = h - this.TOP_MARGIN - this.BOTTOM_MARGIN;
+    const spacing = usable / (this.ROW_COUNT - 1);
 
-    let targetVelocityX = 0;
-    if (Math.abs(this.stickX) > 0.01) {
-      targetVelocityX = this.stickX * this.MAX_HORIZONTAL_SPEED;
-    } else if (this.cursors.left.isDown) {
-      targetVelocityX = -this.MAX_HORIZONTAL_SPEED;
-    } else if (this.cursors.right.isDown) {
-      targetVelocityX = this.MAX_HORIZONTAL_SPEED;
+    this.rowYs = [];
+    for (let i = 0; i < this.ROW_COUNT; i++) {
+      this.rowYs.push(Math.round(this.TOP_MARGIN + i * spacing));
     }
-
-    const currentVel = this.player.body!.velocity.x;
-    const impulseBoost = Phaser.Math.Clamp(Math.abs(this.pendingImpulseX), 0, 1);
-    const totalAccel = this.BASE_ACCEL + impulseBoost * this.IMPULSE_ACCEL;
-    const velocityDelta = targetVelocityX - currentVel;
-    const maxVelocityChange = totalAccel * deltaSec;
-    const appliedChange = Phaser.Math.Clamp(velocityDelta, -maxVelocityChange, maxVelocityChange);
-    this.player.setVelocityX(currentVel + appliedChange);
-
-    if ((this.jumpPressed || this.cursors.up.isDown || this.cursors.space?.isDown) && onGround) {
-      this.player.setVelocityY(-400);
-    }
-
-    this.jumpPressed = false;
-
-    const decay = this.IMPULSE_DECAY * deltaSec;
-    if (this.pendingImpulseX > 0) {
-      this.pendingImpulseX = Math.max(0, this.pendingImpulseX - decay);
-    } else {
-      this.pendingImpulseX = Math.min(0, this.pendingImpulseX + decay);
-    }
-
-    this.updateMovingGaps(deltaSec);
-    this.updateLevelProgress();
-    this.updateDebugText();
-
   }
 
-  private createLevelLayout() {
+  private getPlayerY(): number {
+    return this.rowYs[this.playerRow] - this.PLAYER_H / 2 - this.PLATFORM_THICKNESS / 2;
+  }
+
+  update(_time: number, deltaMs: number) {
+    const dt = deltaMs / 1000;
+
+    this.updateHoles(dt);
+    this.drawPlatforms();
+
+    switch (this.mode) {
+      case 'MENU':
+        this.updateMenuInput();
+        break;
+      case 'PLAY':
+        this.updatePlayerMovement(dt);
+        this.checkHoleCollisions();
+        this.updatePlayerSprite();
+        break;
+      case 'JUMPING':
+        this.updateJumpAnimation();
+        break;
+      case 'FALLING':
+        this.updateFallAnimation();
+        break;
+      case 'STUN':
+        this.updateStun();
+        this.updatePlayerSprite();
+        break;
+      case 'GAMEOVER':
+      case 'WIN':
+        this.updateGameOverInput();
+        break;
+    }
+
+    this.updateHUD();
+  }
+
+  // ===================== HOLES =====================
+
+  private initHoles() {
     const width = this.scale.width;
-    const startY = 140;
-    const spacing = 95;
-    for (let i = 0; i < this.levelCount; i += 1) {
-      const y = startY + i * spacing;
-      const gapWidth = Phaser.Math.Clamp(this.gapWidthBase - i * 18, 70, this.gapWidthBase);
-      const halfGap = gapWidth / 2;
-      const minCenter = halfGap + 24;
-      const maxCenter = width - halfGap - 24;
-      const gapCenter = Phaser.Math.Between(minCenter, maxCenter);
-      const { left, right } = this.createLevelSegments(y, gapCenter, gapWidth);
-      this.levels.push({
-        y,
-        gapWidth,
-        gapCenter,
-        speed: this.gapSpeedBase + i * 35,
-        direction: i % 2 === 0 ? 1 : -1,
-        left,
-        right,
+    this.holes = [];
+
+    const numHoles = this.HOLES_PER_STAGE_BASE + Math.floor(this.stage / 2);
+    const speed = this.BASE_HOLE_SPEED + (this.stage - 1) * this.HOLE_SPEED_PER_STAGE;
+
+    for (let i = 0; i < numHoles; i++) {
+      const row = 1 + (i % (this.ROW_COUNT - 1));
+      this.holes.push({
+        id: i,
+        row,
+        x: Phaser.Math.Between(50, width - 50),
+        speed: speed + Phaser.Math.Between(-15, 15),
+        direction: (i % 2 === 0 ? 1 : -1) as 1 | -1,
       });
     }
   }
 
-  private createLevelSegments(y: number, gapCenter: number, gapWidth: number) {
+  private updateHoles(dt: number) {
     const width = this.scale.width;
-    const halfGap = gapWidth / 2;
-    const leftWidth = Math.max(0, gapCenter - halfGap);
-    const rightX = gapCenter + halfGap;
-    const rightWidth = Math.max(0, width - rightX);
-    const left = this.add.rectangle(0, y, Math.max(leftWidth, 2), this.platformThickness, 0x8b4513).setOrigin(0, 0.5);
-    const right = this.add.rectangle(rightX, y, Math.max(rightWidth, 2), this.platformThickness, 0x8b4513).setOrigin(0, 0.5);
-    this.physics.add.existing(left, true);
-    this.physics.add.existing(right, true);
-    this.platformSegments.add(left);
-    this.platformSegments.add(right);
-    this.positionPlatformSegment(left, 0, y, leftWidth);
-    this.positionPlatformSegment(right, rightX, y, rightWidth);
-    return { left, right };
-  }
 
-  private positionPlatformSegment(rect: Phaser.GameObjects.Rectangle, x: number, y: number, width: number) {
-    const safeWidth = Math.max(width, 2);
-    rect.setPosition(x, y);
-    rect.setDisplaySize(safeWidth, this.platformThickness);
-    rect.setVisible(width > 2);
-    const body = rect.body as Phaser.Physics.Arcade.StaticBody | undefined;
-    if (body) {
-      body.setSize(safeWidth, this.platformThickness);
-      body.setOffset(0, -this.platformThickness / 2);
-      body.updateFromGameObject();
+    for (const hole of this.holes) {
+      hole.x += hole.speed * hole.direction * dt;
+
+      if (hole.x < -this.HOLE_WIDTH / 2) {
+        hole.x = width + this.HOLE_WIDTH / 2;
+      } else if (hole.x > width + this.HOLE_WIDTH / 2) {
+        hole.x = -this.HOLE_WIDTH / 2;
+      }
     }
   }
 
-  private updateMovingGaps(deltaSec: number) {
+  private drawPlatforms() {
     const width = this.scale.width;
-    const buffer = 24;
-    this.levels.forEach((level) => {
-      const halfGap = level.gapWidth / 2;
-      level.gapCenter += level.speed * level.direction * deltaSec;
-      const minCenter = halfGap + buffer;
-      const maxCenter = width - halfGap - buffer;
-      if (level.gapCenter <= minCenter) {
-        level.gapCenter = minCenter;
-        level.direction = 1;
-      } else if (level.gapCenter >= maxCenter) {
-        level.gapCenter = maxCenter;
-        level.direction = -1;
+    const g = this.platformGraphics;
+    g.clear();
+
+    g.fillStyle(0xff00ff, 1);
+
+    for (let row = 0; row < this.ROW_COUNT; row++) {
+      const y = this.rowYs[row];
+      const rowHoles = this.holes.filter(h => h.row === row).sort((a, b) => a.x - b.x);
+
+      if (rowHoles.length === 0) {
+        g.fillRect(0, y, width, this.PLATFORM_THICKNESS);
+      } else {
+        let lastX = 0;
+        for (const hole of rowHoles) {
+          const left = Math.max(0, hole.x - this.HOLE_WIDTH / 2);
+          const right = Math.min(width, hole.x + this.HOLE_WIDTH / 2);
+          if (left > lastX) {
+            g.fillRect(lastX, y, left - lastX, this.PLATFORM_THICKNESS);
+          }
+          lastX = Math.max(lastX, right);
+        }
+        if (lastX < width) {
+          g.fillRect(lastX, y, width - lastX, this.PLATFORM_THICKNESS);
+        }
       }
-      this.positionPlatformSegment(level.left, 0, level.y, level.gapCenter - halfGap);
-      this.positionPlatformSegment(level.right, level.gapCenter + halfGap, level.y, width - (level.gapCenter + halfGap));
+    }
+
+    const topY = this.rowYs[0] - 35;
+    const flash = (Math.floor(this.time.now / 250) % 2 === 0) ? 0x00ff00 : 0x008800;
+    g.fillStyle(flash, 1);
+    g.fillRect(width / 2 - 50, topY, 100, 8);
+  }
+
+  // ===================== PLAYER MOVEMENT =====================
+
+  private updatePlayerMovement(dt: number) {
+    const width = this.scale.width;
+
+    let inputX = 0;
+    if (Math.abs(this.stickX) > 0.1) {
+      inputX = this.stickX;
+    } else if (this.cursors.left?.isDown) {
+      inputX = -1;
+    } else if (this.cursors.right?.isDown) {
+      inputX = 1;
+    }
+
+    this.playerX += inputX * this.PLAYER_SPEED * dt;
+
+    // WRAP AROUND (authentic ZX)
+    if (this.playerX < 0) {
+      this.playerX = width;
+    } else if (this.playerX > width) {
+      this.playerX = 0;
+    }
+
+    const jumpKey = this.cursors.up?.isDown || this.cursors.space?.isDown;
+    if (jumpKey) this.jumpPressed = true;
+
+    if (this.jumpPressed) {
+      this.jumpPressed = false;
+      this.tryJump();
+    }
+  }
+
+  private tryJump() {
+    const holeAbove = this.findHoleAbove();
+    if (holeAbove && this.playerRow > 0) {
+      this.startJumpUp();
+    }
+  }
+
+  private findHoleAbove(): Hole | null {
+    if (this.playerRow <= 0) return null;
+    const aboveRow = this.playerRow - 1;
+    const tolerance = this.HOLE_WIDTH / 2 + this.PLAYER_W / 2 - 5;
+
+    for (const hole of this.holes) {
+      if (hole.row === aboveRow && Math.abs(hole.x - this.playerX) < tolerance) {
+        return hole;
+      }
+    }
+    return null;
+  }
+
+  private startJumpUp() {
+    this.mode = 'JUMPING';
+    this.jumpStartTime = this.time.now;
+    this.jumpStartY = this.getPlayerY();
+    this.jumpTargetRow = this.playerRow - 1;
+  }
+
+  private updateJumpAnimation() {
+    const progress = Math.min((this.time.now - this.jumpStartTime) / this.JUMP_MS, 1);
+    const startY = this.jumpStartY;
+    const endY = this.rowYs[this.jumpTargetRow] - this.PLAYER_H / 2 - this.PLATFORM_THICKNESS / 2;
+
+    const arcHeight = 30;
+    const y = startY + (endY - startY) * progress - Math.sin(progress * Math.PI) * arcHeight;
+    this.playerSprite.setY(y);
+    this.playerSprite.setX(this.playerX);
+
+    if (progress >= 1) {
+      this.playerRow = this.jumpTargetRow;
+      this.score += 10;
+
+      if (this.playerRow === 0) {
+        this.completeStage();
+      } else {
+        this.mode = 'PLAY';
+      }
+    }
+  }
+
+  // ===================== COLLISIONS =====================
+
+  private checkHoleCollisions() {
+    const currentHoles = this.holes.filter(h => h.row === this.playerRow);
+    const fallZone = this.HOLE_WIDTH / 2 - 8;
+
+    for (const hole of currentHoles) {
+      if (Math.abs(hole.x - this.playerX) < fallZone) {
+        this.startFall();
+        return;
+      }
+    }
+  }
+
+  private startFall() {
+    if (this.playerRow >= this.ROW_COUNT - 1) {
+      this.startStun();
+      return;
+    }
+
+    this.mode = 'FALLING';
+    this.jumpStartTime = this.time.now;
+    this.jumpStartY = this.getPlayerY();
+    this.jumpTargetRow = this.playerRow + 1;
+  }
+
+  private updateFallAnimation() {
+    const progress = Math.min((this.time.now - this.jumpStartTime) / this.FALL_MS, 1);
+    const startY = this.jumpStartY;
+    const endY = this.rowYs[this.jumpTargetRow] - this.PLAYER_H / 2 - this.PLATFORM_THICKNESS / 2;
+
+    const y = startY + (endY - startY) * progress;
+    this.playerSprite.setY(y);
+    this.playerSprite.setX(this.playerX);
+
+    if (progress >= 1) {
+      this.playerRow = this.jumpTargetRow;
+      this.startStun();
+    }
+  }
+
+  private startStun() {
+    this.mode = 'STUN';
+    this.stunEndTime = this.time.now + this.STUN_MS;
+    this.playerSprite.setFillStyle(0x0000ff);
+  }
+
+  private updateStun() {
+    const flash = Math.floor(this.time.now / 100) % 2 === 0;
+    this.playerSprite.setFillStyle(flash ? 0x0000ff : 0xff0000);
+
+    if (this.time.now >= this.stunEndTime) {
+      this.playerSprite.setFillStyle(0xff0000);
+      this.mode = 'PLAY';
+    }
+  }
+
+  private updatePlayerSprite() {
+    this.playerSprite.setPosition(this.playerX, this.getPlayerY());
+  }
+
+  // ===================== STAGE/GAME STATE =====================
+
+  private completeStage() {
+    this.stage++;
+    this.score += 100 * this.stage;
+
+    if (this.stage > this.MAX_STAGE) {
+      this.mode = 'WIN';
+      this.showMessage('CONGRATULATIONS!\nYOU ESCAPED!\n\nPress ENTER');
+      return;
+    }
+
+    this.cameras.main.flash(300, 255, 255, 255);
+    this.mode = 'TRANSITION';
+
+    this.time.delayedCall(400, () => {
+      this.respawnPlayer();
+      this.initHoles();
+      this.mode = 'PLAY';
     });
   }
 
-  private updateLevelProgress() {
-    const touched = this.levels.reduce((max, level, index) => {
-      if (this.player.y >= level.y - this.platformThickness) {
-        return Math.max(max, index);
-      }
-      return max;
-    }, -1);
-    if (touched > this.lastLevelTouched) {
-      this.lastLevelTouched = touched;
-      this.levelsDropped = Math.max(0, touched + 1);
-      this.progressText.setText(`Levels dropped: ${this.levelsDropped}/${this.levelCount}`);
-      if (touched === this.levelCount - 1) {
-        this.finalMessage.setText('Final gap below — drop through it!');
-      }
-    }
-    const bottomLevelY = this.levels[this.levels.length - 1]?.y;
-    if (!this.goalReached && bottomLevelY !== undefined && this.player.y > bottomLevelY + 60) {
-      this.goalReached = true;
-      this.finalMessage.setText('Goal reached! ZX Jumping Jack down!');
-      this.finalMessage.setStyle({ backgroundColor: '#00a000', color: '#fff' });
+  private respawnPlayer() {
+    this.playerRow = this.ROW_COUNT - 1;
+    this.playerX = this.scale.width / 2;
+    this.playerSprite.setFillStyle(0xff0000);
+    this.updatePlayerSprite();
+  }
+
+  private showMessage(text: string) {
+    this.messageText.setText(text);
+    this.messageText.setVisible(true);
+  }
+
+  // ===================== HUD / MENU =====================
+
+  private createHUD() {
+    const width = this.scale.width;
+
+    this.hudText = this.add
+      .text(width / 2, 15, '', {
+        fontSize: '20px',
+        color: '#ffff00',
+        fontFamily: 'monospace',
+      })
+      .setOrigin(0.5, 0)
+      .setDepth(1000);
+
+    this.livesText = this.add
+      .text(10, this.scale.height - 28, '', {
+        fontSize: '18px',
+        color: '#00ff00',
+        fontFamily: 'monospace',
+      })
+      .setDepth(1000);
+
+    this.messageText = this.add
+      .text(width / 2, this.scale.height / 2, '', {
+        fontSize: '32px',
+        color: '#ffffff',
+        fontFamily: 'monospace',
+        align: 'center',
+      })
+      .setOrigin(0.5)
+      .setDepth(3000)
+      .setVisible(false);
+  }
+
+  private createMenuOverlay() {
+    const width = this.scale.width;
+    const height = this.scale.height;
+
+    const panel = this.add.rectangle(width / 2, height / 2, width * 0.8, height * 0.7, 0x000080, 0.95);
+    panel.setStrokeStyle(4, 0xffff00);
+
+    const title = this.add
+      .text(width / 2, height * 0.18, 'JUMPING JACK', {
+        fontSize: '32px',
+        color: '#ffff00',
+        fontFamily: 'monospace',
+      })
+      .setOrigin(0.5);
+
+    const subtitle = this.add
+      .text(width / 2, height * 0.25, 'ZX Spectrum Remake', {
+        fontSize: '14px',
+        color: '#00ffff',
+        fontFamily: 'monospace',
+      })
+      .setOrigin(0.5);
+
+    this.statusText = this.add
+      .text(width / 2, height * 0.33, '', {
+        fontSize: '14px',
+        color: '#ffffff',
+        fontFamily: 'monospace',
+        align: 'center',
+      })
+      .setOrigin(0.5);
+
+    const info = this.add
+      .text(width / 2, height * 0.52, [
+        '<- -> or TILT: Move left/right',
+        'UP/SPACE or BUTTON: Jump',
+        '',
+        '* Jump UP through holes to climb!',
+        '* Holes passing over = you fall!',
+        '* Reach the TOP to complete stage!',
+        '* Screen wraps around!',
+      ].join('\n'), {
+        fontSize: '14px',
+        color: '#ffffff',
+        fontFamily: 'monospace',
+        align: 'center',
+      })
+      .setOrigin(0.5);
+
+    const startBtn = this.add
+      .text(width / 2, height * 0.76, '[ START ]', {
+        fontSize: '22px',
+        color: '#00ff00',
+        fontFamily: 'monospace',
+        backgroundColor: '#003322',
+        padding: { x: 16, y: 10 },
+      })
+      .setOrigin(0.5)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerdown', () => this.startRun());
+
+    this.startHintText = this.add
+      .text(width / 2, height * 0.83, 'Press ENTER to start', {
+        fontSize: '13px',
+        color: '#ffffff',
+        fontFamily: 'monospace',
+      })
+      .setOrigin(0.5);
+
+    const controllerUrl = this.getControllerURL();
+    this.qrCode = new QRCodeDisplay(controllerUrl);
+
+    this.menuContainer = this.add.container(0, 0, [
+      panel, title, subtitle, this.statusText, info, startBtn, this.startHintText
+    ]);
+    this.menuContainer.setDepth(2000);
+
+    this.updateMenuStatus();
+  }
+
+  private updateMenuStatus() {
+    const status = this.controllerConnected ? '🟢 Connected' : '🔴 Not connected';
+    this.statusText?.setText(`Room: ${this.room}\nController: ${status}`);
+    this.startHintText?.setText(
+      this.controllerConnected ? 'Press ENTER or tap START' : 'Press ENTER to start'
+    );
+  }
+
+  private updateMenuInput() {
+    const enter = this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.ENTER);
+    if ((enter && Phaser.Input.Keyboard.JustDown(enter)) || this.jumpPressed) {
+      this.jumpPressed = false;
+      this.startRun();
     }
   }
 
-  private updateDebugText() {
-    const nextIndex = Math.min(this.levels.length - 1, Math.max(0, this.lastLevelTouched + 1));
-    const nextGap = this.levels[nextIndex];
-    const gapCenterText = nextGap ? Math.round(nextGap.gapCenter).toString() : '—';
-      const gapWidthText = nextGap ? Math.round(nextGap.gapWidth).toString() : '—';
-      // include lastMove* fields so TS knows they are used for debugging
-      const moveInfo = `Impulse: ${this.lastMoveImpulseStrength.toFixed(2)} Beta: ${Math.round(this.lastMoveBeta)} Gamma: ${Math.round(this.lastMoveGamma)}`;
-      const fmt = (v: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '0.00');
-      this.debugText.setText(
-        `Stick X: ${fmt(this.stickX)}\n` +
-          `Stick Y: ${fmt(this.stickY)}\n` +
-          `Levels dropped: ${this.levelsDropped}/${this.levelCount}\n` +
-          `Next gap center: ${gapCenterText}\n` +
-          `Gap width: ${gapWidthText}\n` +
-          `${moveInfo}\n` +
-          `Gamma axis: ${this.gammaEnabled ? 'Enabled' : 'Disabled'}\n` +
-          `Goal: ${this.goalReached ? 'Achieved' : 'Pursuing'}`
-      );
+  private updateGameOverInput() {
+    const enter = this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.ENTER);
+    if ((enter && Phaser.Input.Keyboard.JustDown(enter)) || this.jumpPressed) {
+      this.jumpPressed = false;
+      this.enterMenu();
+    }
   }
 
-  private updateStatus() {
-    const status = this.controllerConnected ? '🟢 Connected' : '🔴 Disconnected';
-    this.statusText.setText(`Room: ${this.room}\nController: ${status}`);
+  private enterMenu() {
+    this.mode = 'MENU';
+    this.menuContainer.setVisible(true);
+    this.playerSprite.setVisible(false);
+    this.messageText.setVisible(false);
+    this.initHoles();
+  }
+
+  private startRun() {
+    this.mode = 'PLAY';
+    this.menuContainer.setVisible(false);
+    this.playerSprite.setVisible(true);
+    this.messageText.setVisible(false);
+
+    this.stage = 1;
+    this.score = 0;
+    this.lives = this.START_LIVES;
+
+    this.initHoles();
+    this.respawnPlayer();
+  }
+
+  private updateHUD() {
+    if (this.score > this.hiScore) this.hiScore = this.score;
+
+    const hi = this.hiScore.toString().padStart(6, '0');
+    const sc = this.score.toString().padStart(6, '0');
+    this.hudText.setText(`HI:${hi}  SC:${sc}  STAGE:${this.stage}`);
+
+    const icons = new Array(this.lives).fill('J').join(' ');
+    this.livesText.setText(`LIVES: ${icons}`);
   }
 
   shutdown() {
-    // Cleanup QR code
-    if (this.qrCode) {
-      this.qrCode.destroy();
-    }
+    this.qrCode?.destroy();
   }
 }
