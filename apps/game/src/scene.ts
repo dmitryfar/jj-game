@@ -2,6 +2,7 @@ import Phaser from 'phaser';
 import { GameSocket } from './socket';
 import { QRCodeDisplay } from './qrcode';
 import { RemoteGamepadManager } from './remoteGamepad';
+import { hazardCountForStage, LEVELS_21 } from './levelConfig';
 
 /**
  * JUMPING JACK - Authentic ZX Spectrum remake
@@ -25,11 +26,20 @@ interface Hole {
   direction: -1 | 1;
 }
 
+interface Hazard {
+  id: number;
+  row: number;     // 0..6
+  x: number;
+  speed: number;   // px/s
+  w: number;
+  h: number;
+  sprite: Phaser.GameObjects.Sprite;
+}
+
 export class GameScene extends Phaser.Scene {
   // === ZX Spectrum authentic constants ===
   private readonly ROW_COUNT = 8;        // 0-6 = platforms, 7 = ground
   private readonly GROUND_ROW = 7;       // bottom row is ground (no platform)
-  private readonly HOLES_PER_STAGE_BASE = 5;
   private readonly MAX_HOLES = 20;       // max holes before they stop spawning
   private readonly PLATFORM_THICKNESS = 10;
   private readonly TOP_MARGIN = 80;
@@ -38,15 +48,10 @@ export class GameScene extends Phaser.Scene {
   private readonly PLAYER_H = 26;
   private readonly HOLE_WIDTH = 52;
 
-  private readonly BASE_HOLE_SPEED = 70;
-  private readonly HOLE_SPEED_PER_STAGE = 12;
-  private readonly PLAYER_SPEED = 200;
-
   private readonly JUMP_MS = 300;
   private readonly FALL_MS = 250;
   private readonly STUN_MS = 1000;
   private readonly START_LIVES = 6;
-  private readonly MAX_STAGE = 20;
 
   // === Game state ===
   private mode: GameMode = 'MENU';
@@ -66,6 +71,13 @@ export class GameScene extends Phaser.Scene {
   // === World ===
   private rowYs: number[] = [];
   private holes: Hole[] = [];
+  private hazards: Hazard[] = [];
+  private readonly MAX_HAZARDS = 20;
+  private holeSpawnIndex = 0;
+  private moveSpeed = 0;
+
+  // short card between levels
+  private readonly LEVEL_CARD_MS = 1200;
 
   // === Graphics ===
   private playerSprite!: Phaser.GameObjects.Sprite;
@@ -129,6 +141,7 @@ export class GameScene extends Phaser.Scene {
 
     // Create player sprite texture
     this.createPlayerTexture();
+    this.createHazardTexture();
 
     this.playerX = width / 2;
     this.playerSprite = this.add.sprite(
@@ -242,6 +255,18 @@ export class GameScene extends Phaser.Scene {
     gs.destroy();
   }
 
+  private createHazardTexture() {
+    if (this.textures.exists('hazard')) return;
+    const g = this.make.graphics({ x: 0, y: 0 });
+    g.fillStyle(0xffffff, 1);
+    g.fillRect(2, 4, 12, 10);
+    g.fillStyle(0x000000, 1);
+    g.fillRect(5, 7, 2, 2);
+    g.fillRect(9, 7, 2, 2);
+    g.generateTexture('hazard', 16, 16);
+    g.destroy();
+  }
+
   private getPlayerY(): number {
     return this.rowYs[this.playerRow] - this.PLAYER_H / 2 - this.PLATFORM_THICKNESS / 2;
   }
@@ -250,6 +275,7 @@ export class GameScene extends Phaser.Scene {
     const dt = deltaMs / 1000;
 
     this.updateHoles(dt);
+    this.updateHazards(dt);
     this.drawPlatforms();
 
     switch (this.mode) {
@@ -259,6 +285,7 @@ export class GameScene extends Phaser.Scene {
       case 'PLAY':
         this.updatePlayerMovement(dt);
         this.checkHoleCollisions();
+        this.checkHazardCollisions();
         this.updatePlayerSprite();
         break;
       case 'JUMPING':
@@ -272,6 +299,7 @@ export class GameScene extends Phaser.Scene {
         break;
       case 'STUN':
         this.updateStun();
+        this.checkHazardCollisions();
         this.updatePlayerSprite();
         break;
       case 'GAMEOVER':
@@ -283,24 +311,23 @@ export class GameScene extends Phaser.Scene {
     this.updateHUD();
   }
 
-  // ===================== HOLES =====================
+  // ===================== HOLES (DETERMINISTIC) =====================
 
   private initHoles() {
     const width = this.scale.width;
     this.holes = [];
+    this.holeSpawnIndex = 0; // reset spawn plan index
 
-    const numHoles = this.HOLES_PER_STAGE_BASE + Math.floor(this.stage / 2);
-    const speed = this.BASE_HOLE_SPEED + (this.stage - 1) * this.HOLE_SPEED_PER_STAGE;
+    const level = LEVELS_21[this.stage - 1];
 
-    for (let i = 0; i < numHoles; i++) {
-      // Holes on rows 0-6 only (not on ground row 7)
-      const row = i % this.GROUND_ROW;
+    for (let i = 0; i < level.startHoles.length; i++) {
+      const seed = level.startHoles[i];
       this.holes.push({
         id: i,
-        row,
-        x: Phaser.Math.Between(50, width - 50),
-        speed: speed + Phaser.Math.Between(-15, 15),
-        direction: (i % 2 === 0 ? 1 : -1) as 1 | -1,
+        row: seed.row,
+        x: seed.x * width,
+        speed: level.holeBaseSpeed * seed.speedMul,
+        direction: seed.dir,
       });
     }
   }
@@ -309,19 +336,97 @@ export class GameScene extends Phaser.Scene {
     if (this.holes.length >= this.MAX_HOLES) return;
 
     const width = this.scale.width;
-    const speed = this.BASE_HOLE_SPEED + (this.stage - 1) * this.HOLE_SPEED_PER_STAGE;
+    const level = LEVELS_21[this.stage - 1];
 
-    // Spawn hole near player's row (above or same level)
-    const targetRow = Math.max(0, this.playerRow - Phaser.Math.Between(0, 2));
-    if (targetRow >= this.GROUND_ROW) return; // no holes on ground
+    // Use deterministic spawn plan cyclically
+    const seed = level.spawnPlan[this.holeSpawnIndex++ % level.spawnPlan.length];
 
     this.holes.push({
       id: this.holes.length,
-      row: targetRow,
-      x: Phaser.Math.Between(50, width - 50),
-      speed: speed + Phaser.Math.Between(-15, 25),
-      direction: (Phaser.Math.Between(0, 1) === 0 ? 1 : -1) as 1 | -1,
+      row: seed.row,
+      x: seed.x * width,
+      speed: level.holeBaseSpeed * seed.speedMul,
+      direction: seed.dir,
     });
+  }
+
+  // ===================== HAZARDS =====================
+
+  private initHazards() {
+    // Destroy old sprites
+    for (const hz of this.hazards) {
+      hz.sprite.destroy();
+    }
+    this.hazards = [];
+
+    const width = this.scale.width;
+    const n = hazardCountForStage(this.stage, this.MAX_HAZARDS);
+    const level = LEVELS_21[this.stage - 1];
+
+    // Hazard speed equals player speed (ZX authentic)
+    const speed = this.moveSpeed;
+
+    const palette = [0xff00ff, 0x00ff00, 0xff0000, 0x00ffff, 0xffff00, 0xffffff];
+
+    for (let i = 0; i < n; i++) {
+      const seed = level.hazards[i];
+      const x = seed.x * width;
+      const row = seed.row;
+
+      const sprite = this.add.sprite(x, this.rowYs[row] - 8, 'hazard');
+      sprite.setDepth(2000);
+      sprite.setTint(palette[seed.type % palette.length]);
+
+      this.hazards.push({
+        id: i,
+        row,
+        x,
+        speed,
+        w: 16,
+        h: 16,
+        sprite,
+      });
+    }
+  }
+
+  private updateHazards(dt: number) {
+    const width = this.scale.width;
+
+    for (const hz of this.hazards) {
+      // Move left only (right → left)
+      hz.x -= hz.speed * dt;
+
+      // Wrap: when exiting left, appear on right and move one row up
+      if (hz.x < -hz.w / 2) {
+        hz.x = width + hz.w / 2;
+        // Row up with wrap: 0 → 6 (GROUND_ROW - 1)
+        hz.row = (hz.row - 1 + this.GROUND_ROW) % this.GROUND_ROW;
+      }
+
+      hz.sprite.setPosition(hz.x, this.rowYs[hz.row] - 8);
+    }
+  }
+
+  private checkHazardCollisions() {
+    // Hazards only on rows 0..6; if player on ground, no collision
+    if (this.playerRow >= this.GROUND_ROW) return;
+
+    // Collisions only in vulnerable modes
+    if (!(this.mode === 'PLAY' || this.mode === 'STUN')) return;
+
+    const px = this.playerX;
+    const prow = this.playerRow;
+    const tol = 2;
+
+    for (const hz of this.hazards) {
+      if (hz.row !== prow) continue;
+
+      const hitX = Math.abs(hz.x - px) < (this.PLAYER_W / 2 + hz.w / 2 - tol);
+      if (hitX) {
+        this.loseLife();
+        return;
+      }
+    }
   }
 
   private updateHoles(dt: number) {
@@ -399,7 +504,7 @@ export class GameScene extends Phaser.Scene {
       inputX = 1;
     }
 
-    this.playerX += inputX * this.PLAYER_SPEED * dt;
+    this.playerX += inputX * this.moveSpeed * dt;
 
     // WRAP AROUND (authentic ZX)
     if (this.playerX < 0) {
@@ -581,22 +686,34 @@ export class GameScene extends Phaser.Scene {
 
   // ===================== STAGE/GAME STATE =====================
 
+  private applyLevelSpeed() {
+    const level = LEVELS_21[this.stage - 1]; // или LEVELS_20, если оставил так
+    this.moveSpeed = level.holeBaseSpeed;
+  }
+
   private completeStage() {
     this.stage++;
     this.score += 100 * this.stage;
 
-    if (this.stage > this.MAX_STAGE) {
+    if (this.stage > this.MAX_HAZARDS + 1) {
       this.mode = 'WIN';
-      this.showMessage('CONGRATULATIONS!\nYOU ESCAPED!\n\nPress ENTER');
+      this.showMessage('After jumping the very\nlast gap.\n\n- WELL DONE\n\nPress ENTER');
       return;
     }
 
     this.cameras.main.flash(300, 255, 255, 255);
     this.mode = 'TRANSITION';
 
-    this.time.delayedCall(400, () => {
+    const n = hazardCountForStage(this.stage, this.MAX_HAZARDS);
+    const label = n === 1 ? 'HAZARD' : 'HAZARDS';
+    this.showMessage(`JUMPING JACK\n\nNEXT LEVEL - ${n} ${label}`);
+
+    this.time.delayedCall(this.LEVEL_CARD_MS, () => {
+      this.messageText.setVisible(false);
+      this.applyLevelSpeed();
       this.respawnPlayer();
       this.initHoles();
+      this.initHazards();
       this.mode = 'PLAY';
     });
   }
@@ -614,7 +731,7 @@ export class GameScene extends Phaser.Scene {
     if (this.lives <= 0) {
       this.mode = 'GAMEOVER';
       if (this.score > this.hiScore) this.hiScore = this.score;
-      this.showMessage('GAME OVER\\n\\nPress ENTER');
+      this.showMessage('GAME OVER\n\nPress ENTER');
       return;
     }
 
@@ -623,6 +740,8 @@ export class GameScene extends Phaser.Scene {
     this.mode = 'TRANSITION';
 
     this.time.delayedCall(300, () => {
+      this.initHoles();
+      this.initHazards();
       this.respawnPlayer();
       this.mode = 'PLAY';
     });
@@ -777,6 +896,7 @@ export class GameScene extends Phaser.Scene {
     this.playerSprite.setVisible(false);
     this.messageText.setVisible(false);
     this.initHoles();
+    this.initHazards();
   }
 
   private startRun() {
@@ -789,7 +909,9 @@ export class GameScene extends Phaser.Scene {
     this.score = 0;
     this.lives = this.START_LIVES;
 
+    this.applyLevelSpeed();
     this.initHoles();
+    this.initHazards();
     this.respawnPlayer();
   }
 
